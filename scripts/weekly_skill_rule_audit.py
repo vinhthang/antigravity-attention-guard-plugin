@@ -182,6 +182,37 @@ def _audit_skills_and_plugins(config_root: Path) -> tuple[dict[str, Any], list[s
     return {"total_skills": len(known_skills), "plugins_audited": plugin_count}, errors, known_skills
 
 
+_AUDIT_NOISE_MARKERS = (
+    "repeated_cli_errors",
+    "_CLI_ERROR_RE",
+    '"transcripts_scanned":',
+    '"always_on_injected_chars":',
+    "Weekly Audit valid=",
+)
+_SELF_INSPECT_UI_TOOLS = frozenset({"update_focus", "update_steps"})
+_SELF_INSPECT_ARG_MARKERS = (
+    "weekly_skill_rule_audit.py",
+    ".system_generated/logs/transcript",
+    ".system_generated/steps/",
+)
+
+
+def _is_self_inspection_turn(entry: dict[str, Any]) -> bool:
+    """Return True when every non-UI tool call in a PLANNER_RESPONSE audits scripts or transcript logs."""
+    calls = [
+        tc
+        for tc in (entry.get("tool_calls") or [])
+        if isinstance(tc, dict) and tc.get("name") not in _SELF_INSPECT_UI_TOOLS
+    ]
+    if not calls:
+        return False
+    for tc in calls:
+        args_blob = json.dumps(tc.get("args") or {})
+        if not any(marker in args_blob for marker in _SELF_INSPECT_ARG_MARKERS):
+            return False
+    return True
+
+
 def _scan_transcripts(
     brain_root: Path,
     known_skills: dict[str, Path],
@@ -210,6 +241,7 @@ def _scan_transcripts(
                 "weekly_skill_rule_audit.py" in full_text
                 and "Weekly Skills & Rules Health Audit" in full_text
             )
+            skip_turn_outputs = False
             for raw in full_text.splitlines():
                 try:
                     entry = json.loads(raw)
@@ -231,13 +263,38 @@ def _scan_transcripts(
                         for sname in skill_names:
                             if f"/{sname}/SKILL.md" in pval:
                                 usage[sname] += 1
-                if is_audit_transcript or "repeated_cli_errors" in raw or "_CLI_ERROR_RE" in raw:
+                if isinstance(entry, dict):
+                    etype = entry.get("type")
+                    if etype == "USER_INPUT":
+                        skip_turn_outputs = False
+                        continue
+                    if etype == "PLANNER_RESPONSE":
+                        skip_turn_outputs = _is_self_inspection_turn(entry)
+                        continue
+                    if entry.get("status") == "RUNNING":
+                        continue
+
+                content_str = (
+                    str(entry.get("content") or "")
+                    if isinstance(entry, dict) and "content" in entry
+                    else None
+                )
+                if content_str is not None and (
+                    content_str.startswith("Showing lines ") or "\nShowing lines " in content_str
+                ):
                     continue
-                if isinstance(entry, dict) and entry.get("type") == "PLANNER_RESPONSE":
+                scan_target = content_str if content_str is not None else raw
+
+                if is_audit_transcript or skip_turn_outputs:
                     continue
-                for err_m in _CLI_ERROR_RE.finditer(raw):
+                if any(marker in raw or marker in scan_target for marker in _AUDIT_NOISE_MARKERS):
+                    continue
+
+                seen_in_entry: set[str] = set()
+                for err_m in _CLI_ERROR_RE.finditer(scan_target):
                     norm = " ".join(err_m.group(1).strip().split())
-                    if norm:
+                    if norm and norm not in seen_in_entry:
+                        seen_in_entry.add(norm)
                         cli_errors[norm] += 1
         except OSError:
             continue

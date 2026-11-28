@@ -25,6 +25,17 @@ Governing specification: [spec.md](./spec.md)
 - Plugin surface & deploy (`surface_validator.py --json` & `deploy_plugin.py`): **`valid: true` (`always_on_chars: 3986 / 8000`)**, synced live to `~/.gemini/config/plugins/attention-guard`.
 - Live dry-run audit (`weekly_skill_rule_audit.py --days 7 --json`): Scanned `234` recent transcripts (`31` skills, `30` active, `1` unused `use-yaak`, `6,989 / 8,000` `always_on` chars, `14` repeated CLI error signatures).
 
+### Run 2 — 2026-11-28
+
+- Environment: macOS, Python `3.11`, Antigravity `2.4`.
+- Result: PASS (`AC-048-1`..`AC-048-2` passed after Case 1 bugfix for `rtk/hooks.json` `"enabled": bool`, self-inspection turn exclusion, and per-entry deduplication).
+- Full test suite (`rtk pytest tests/ -q`): **`180 passed in 3.03s`** (`0` failed; includes restored `6dda0be` baseline tests + `c6cac59` regression tests + new validator/audit tests).
+- Mutation audits (`mutation_runner.py` under `PYTHONDONTWRITEBYTECODE=1 pytest -p no:cacheprovider`):
+  - `scripts/surface_validator.py`: **`94.7%` (`18/19` killed)**
+  - `scripts/weekly_skill_rule_audit.py`: **`81.2%` (`13/16` killed)**
+- Code review & bundle verify (`prepare_code_review.py --repo .`, `git diff --check HEAD`, `deploy_plugin.py --verify-only`): **`0` P0/P1 findings**, bundle valid.
+- Live dry-run audit (`weekly_skill_rule_audit.py --days 7 --json` & `system_audit.py --json`): **`valid: true` (`errors: []`, exit `0`)**, `5,474 / 8,000` `always_on` chars across `15` rules (`3` `always_on`, `12` `model_decision`), `36` skills across `9` plugins (`35` active, `1` unused `en-vi-book-translation-review`), `186` transcripts scanned, `1` recurring CLI signature (`unknown flag: --disable-all`, `count: 2`), `denials_7d.total: 3`.
+
 ## Real-world observations
 
 No real-world confirmation has been recorded.

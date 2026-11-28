@@ -461,4 +461,67 @@ def test_ruleless_vendor_plugin_skips_rules_trigger_check(tmp_path):
     assert census["skills"] == ["vendor-setup"]
 
 
+def test_check_hooks_group_enabled_bool_and_optional_type(tmp_path):
+    """Hook groups allow boolean 'enabled' and optional handler 'type' (defaulting to 'command')."""
+    # 1. validate_plugin_surface passes on rtk-style hooks.json with "enabled": true
+    (tmp_path / "hooks.json").write_text(
+        json.dumps(
+            {
+                "rtk-rewrite": {
+                    "enabled": True,
+                    "PreToolUse": [
+                        {
+                            "matcher": "run_command",
+                            "hooks": [{"type": "command", "command": "rtk hook antigravity", "timeout": 10}],
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok, errs, _ = validate_plugin_surface(tmp_path)
+    assert ok is True, f"Expected enabled=True hooks.json to pass, got: {errs}"
+    assert errs == []
+
+    # 2. check_hooks passes on enabled=False and omitted handler type, rejects None or non-command type
+    valid_omitted_type = json.dumps(
+        {
+            "safety-gate": {
+                "enabled": False,
+                "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "echo ok"}]}],
+            }
+        }
+    )
+    errs_ok = []
+    check_hooks(DEFAULT_SURFACE, valid_omitted_type, {}, errs_ok)
+    assert errs_ok == []
+
+    for bad_type in (None, "shell"):
+        bad_type_json = json.dumps(
+            {"hooks": {"PreToolUse": [{"type": bad_type, "command": "echo ok"}]}}
+        )
+        errs_bad_type = []
+        check_hooks(DEFAULT_SURFACE, bad_type_json, {}, errs_bad_type)
+        assert any("must have type 'command'" in e for e in errs_bad_type), (
+            f"Expected type error for {bad_type!r}, got {errs_bad_type}"
+        )
+
+    # 3. check_hooks rejects non-boolean enabled values ("true" and int 1)
+    for bad_enabled in ("true", 1):
+        bad_enabled_json = json.dumps(
+            {
+                "rtk-rewrite": {
+                    "enabled": bad_enabled,
+                    "PreToolUse": [{"type": "command", "command": "echo ok"}],
+                }
+            }
+        )
+        errs_bad_enabled = []
+        check_hooks(DEFAULT_SURFACE, bad_enabled_json, {}, errs_bad_enabled)
+        assert any("field 'enabled' must be a boolean" in e for e in errs_bad_enabled), (
+            f"Expected boolean error for {bad_enabled!r}, got {errs_bad_enabled}"
+        )
+
+
 

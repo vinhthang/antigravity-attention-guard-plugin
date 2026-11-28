@@ -256,7 +256,7 @@ def _validate_hook_entry(
     if not isinstance(hook_obj, dict):
         errs.append(f"Hook command entry in '{event_name}' must be an object, got {type(hook_obj).__name__}")
         return
-    htype = hook_obj.get("type")
+    htype = "command" if "type" not in hook_obj else hook_obj.get("type")
     if htype != "command":
         errs.append(f"Hook in '{event_name}' must have type 'command', got '{htype}'")
     cmd = hook_obj.get("command")
@@ -324,6 +324,12 @@ def check_hooks(
             errs.append(f"Hook group '{group_name}' must be a JSON object")
             continue
         for event_name, entries in event_dict.items():
+            if event_name == "enabled":
+                if not isinstance(entries, bool):
+                    errs.append(
+                        f"Hook group '{group_name}' field 'enabled' must be a boolean, got {type(entries).__name__}"
+                    )
+                continue
             if event_name not in surface.hook_events:
                 errs.append(
                     f"Invalid hook event '{event_name}' in '{group_name}' "
