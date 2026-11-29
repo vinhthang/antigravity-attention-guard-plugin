@@ -233,3 +233,23 @@ def test_split_shell_segments_quotes_and_exec_nested_shell(tmp_path, monkeypatch
     monkeypatch.setenv("AGY_KUBECTL_GUARD_CONFIG", str(policy))
     assert kubectl_guard.check_kubectl_mutation('kubectl exec -n qa2 pod-1 -- sh -c "chmod 755 /app/run.sh"') is not None
     assert kubectl_guard.check_kubectl_mutation("kubectl exec -n qa2 pod-1 -- sh -c") is None
+
+
+def test_pulsarctl_readonly_stats_with_update_topic_allowed_and_clear_backlog_blocked(tmp_path, monkeypatch):
+    policy = _write_policy(tmp_path)
+    monkeypatch.setenv("AGY_KUBECTL_GUARD_CONFIG", str(policy))
+    corp_cfg = _write_kubeconfig(tmp_path / "corp.yaml", "qa2")
+    monkeypatch.setenv("KUBECONFIG", str(corp_cfg))
+
+    assert (
+        kubectl_guard.check_kubectl_mutation(
+            "kubectl exec -n qa2 pulsar-0 -- pulsarctl topics stats persistent://private/Alert/Update -o json"
+        )
+        is None
+    )
+    assert (
+        kubectl_guard.check_kubectl_mutation(
+            "kubectl exec -n qa2 pulsar-0 -- pulsarctl subscriptions clear-backlog -s sub1 persistent://private/Alert/Data"
+        )
+        is not None
+    )

@@ -89,6 +89,21 @@ _EXEC_MUTATION_BINS = frozenset(
 )
 
 _EXEC_SQL_MUTATION_RE = re.compile(r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE)\b", re.IGNORECASE)
+_SQL_OR_SHELL_BINS = frozenset({"psql", "mysql", "mariadb", "sqlite3", "mongosh", "redis-cli", "sh", "bash", "zsh"})
+_PULSARCTL_MUTATING_SUBCMDS = frozenset(
+    {
+        "clear-backlog",
+        "delete",
+        "create",
+        "update",
+        "unload",
+        "reset-cursor",
+        "upload",
+        "truncate",
+        "expire-messages",
+        "skip",
+    }
+)
 _INPLACE_EDIT_RE = re.compile(r"\b(?:sed|perl)\s+[^;&|]*-i\b")
 _REDIRECT_RE = re.compile(r"(?:\d*>>?|\&>>?)\s*(\S+)")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(.*)$")
@@ -155,7 +170,7 @@ def _load_policy() -> tuple[Optional[dict], Optional[str]]:
 
 
 def _is_exec_mutating(exec_tokens: list[str]) -> bool:
-    """Return True if remote exec command contains mutating file, process, or DB ops."""
+    """Return True if remote exec command contains mutating file, process, DB, or pulsarctl ops."""
     if not exec_tokens:
         return False
     joined = " ".join(exec_tokens)
@@ -164,7 +179,7 @@ def _is_exec_mutating(exec_tokens: list[str]) -> bool:
             target = match.group(1).strip("'\"")
             if target != "/dev/null":
                 return True
-        if _INPLACE_EDIT_RE.search(sub) or _EXEC_SQL_MUTATION_RE.search(sub):
+        if _INPLACE_EDIT_RE.search(sub):
             return True
         try:
             sub_toks = shlex.split(sub)
@@ -176,6 +191,13 @@ def _is_exec_mutating(exec_tokens: list[str]) -> bool:
             continue
         cmd_bin = os.path.basename(sub_toks[0])
         if cmd_bin in _EXEC_MUTATION_BINS:
+            return True
+        if cmd_bin == "pulsarctl":
+            pos = [t.lower() for t in sub_toks[1:5] if not t.startswith("-")]
+            if any(tok in _PULSARCTL_MUTATING_SUBCMDS for tok in pos[:2]):
+                return True
+            continue
+        if cmd_bin in _SQL_OR_SHELL_BINS and _EXEC_SQL_MUTATION_RE.search(sub):
             return True
         if cmd_bin in ("sh", "bash", "zsh") and "-c" in sub_toks:
             idx = sub_toks.index("-c")

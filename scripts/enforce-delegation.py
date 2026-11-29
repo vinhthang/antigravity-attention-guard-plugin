@@ -41,6 +41,11 @@ TEST_TAMPER_PATTERNS = [
     "test.skip(",
     "t.Skip(",
     "assert True",
+    "@Disabled",
+    "Assumptions.assumeTrue(false)",
+    "assumeTrue(false)",
+    "assumeFalse(true)",
+    "#[ignore]",
 ]
 
 
@@ -65,9 +70,11 @@ def is_test_file(target_file: str) -> bool:
         return False
     norm = target_file.replace("\\", "/").lower()
     base = os.path.basename(norm)
-    if "/tests/" in norm or norm.startswith("tests/") or "/test/" in norm:
+    if "/tests/" in norm or norm.startswith("tests/") or "/test/" in norm or "/src/test/" in norm:
         return True
     if (base.startswith("test_") and base.endswith(".py")) or base.endswith("_test.py"):
+        return True
+    if base.endswith(("test.java", "tests.java", "it.java", "test.kt", "spec.kt", "_test.rs")):
         return True
     if base.endswith(
         (
@@ -206,6 +213,19 @@ def check_test_tampering(target_file: str, args: dict) -> Optional[str]:
         lang_ext = "go"
         patterns = [
             "t.Skip(",
+        ]
+    elif lower_target.endswith((".java", ".kt")):
+        lang_ext = "ts"
+        patterns = [
+            "@Disabled",
+            "Assumptions.assumeTrue(false)",
+            "assumeTrue(false)",
+            "assumeFalse(true)",
+        ]
+    elif lower_target.endswith(".rs"):
+        lang_ext = "ts"
+        patterns = [
+            "#[ignore]",
         ]
     else:
         lang_ext = "other"

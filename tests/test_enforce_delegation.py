@@ -264,3 +264,37 @@ class TestMarkdownHelper:
         assert is_markdown_file("") is False
         assert is_markdown_file(None) is False
 
+
+class TestPolyglotTestTampering:
+    @pytest.mark.parametrize(
+        "target_file,content",
+        [
+            ("src/test/java/com/axon/AlertIntegrationTest.java", '@Disabled("flaky")\nvoid testX() {}'),
+            ("src/test/java/com/axon/AlertTest.java", "Assumptions.assumeTrue(false);\n"),
+            ("src/test/kotlin/com/axon/RouterSpec.kt", '@Disabled("later")\nfun testY() {}'),
+            ("src/lib_test.rs", "#[ignore]\nfn skipped_case() {}\n"),
+        ],
+    )
+    def test_java_kotlin_rust_skip_markers_denied(self, target_file, content):
+        res = run_hook({
+            "modelName": "gemini-4-neon",
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": target_file, "Content": content},
+            },
+        })
+        assert res["decision"] == "deny"
+
+    def test_java_comment_mentioning_disabled_is_allowed(self):
+        res = run_hook({
+            "modelName": "gemini-4-neon",
+            "toolCall": {
+                "name": "write_file",
+                "args": {
+                    "Path": "src/test/java/com/axon/AlertUnitTest.java",
+                    "Content": "// Never use @Disabled here\n@Test void ok() {}\n",
+                },
+            },
+        })
+        assert res["decision"] == "allow"
+
