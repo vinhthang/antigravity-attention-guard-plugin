@@ -450,3 +450,92 @@ def test_scan_transcripts_excludes_json_audit_read_file_user_input_and_dedupes_p
     report = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=db, days=7, min_repeat=2)
     patterns = {item["pattern"]: item["count"] for item in report["repeated_cli_errors"]}
     assert patterns == {"unknown flag: --twice-real": 2}
+
+
+def _write_skill(root, name, body="Instructions."):
+    directory = root / name
+    directory.mkdir(parents=True)
+    path = directory / "SKILL.md"
+    path.write_text(f"---\nname: {name}\ndescription: Test skill\n---\n\n{body}\n", encoding="utf-8")
+    return path
+
+
+def test_extra_skills_limit_precedence_and_warnings(tmp_path):
+    cfg, extra = tmp_path / "config", tmp_path / "extra"
+    _write_minimal_config(cfg)
+    _write_skill(cfg / "skills", "shadowed")
+    _write_skill(extra, "shadowed", "[bad](missing.md)")
+    _write_skill(extra, "at-limit", "é" * 12000)
+    _write_skill(extra, "oversized", "é" * 12001)
+    report = run_weekly_audit(config_root=cfg, brain_root=tmp_path / "brain", extra_skills_dirs=[extra])
+    assert report["valid"] is True
+    assert report["skills"]["total_skills"] == 3
+    assert len(report["warnings"]) == 1
+    assert "oversized" in report["warnings"][0] and "24000" in report["warnings"][0]
+
+    _write_skill(cfg / "skills", "too-long", "é" * 12001)
+    report = run_weekly_audit(config_root=cfg, brain_root=tmp_path / "brain")
+    assert report["valid"] is False
+    assert report["warnings"] == []
+    assert any("too-long" in error and "24000" in error for error in report["errors"])
+
+
+def test_extra_skills_cli_and_default_budget(tmp_path):
+    cfg, extra = tmp_path / "config", tmp_path / "extra"
+    _write_minimal_config(cfg)
+    (cfg / "rules" / "rtk.md").write_text("---\ntrigger: always_on\n---\n" + "x" * 15999)
+    _write_skill(extra, "oversized", "x" * 24001)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "weekly_skill_rule_audit.py"), "--config-root", str(cfg),
+         "--brain-root", str(tmp_path / "brain"), "--db-path", str(tmp_path / "missing.db"),
+         "--extra-skills-dir", str(extra)],
+        capture_output=True, text=True, check=True,
+    )
+    assert "warnings=1" in result.stdout
+
+
+def test_script_backed_skill_execution_tracking(tmp_path):
+    cfg, brain = tmp_path / "config", tmp_path / "brain"
+    _write_minimal_config(cfg)
+    read_calls = []
+    for name in ("used", "read-only", "unread", "metadata-only"):
+        skill = _write_skill(cfg / "skills", name)
+        scripts = skill.parent / "scripts"
+        scripts.mkdir()
+        (scripts / "__pycache__").mkdir()
+        (scripts / "cache.pyc").touch()
+        (scripts / "__init__.py").touch()
+        if name != "metadata-only":
+            (scripts / "tool.py").touch()
+        if name != "unread":
+            read_calls.append({"name": "read_file", "args": {"Path": str(skill)}})
+
+    transcript = brain / "conv" / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    commands = [
+        {"name": "default_api:run_command", "args": {"CommandLine": "python3 /skills/used/scripts/tool.py"}},
+        {"name": "mcp_agy-fast_fast_run_checks", "args": {"commands": [
+            {"command": "python3 used/scripts/tool.py"}, "pytest read-only/scripts/test_tool.py",
+            "python3 weekly_skill_rule_audit.py --json read-only/scripts/tool.py",
+        ]}},
+        {"name": "default_api:call_mcp_tool", "args": {
+            "ServerName": "agy-fast", "ToolName": "run_checks",
+            "Arguments": json.dumps({"commands": ["python3 used/scripts/tool.py",
+                "python3 mutation_runner.py --target-file read-only/scripts/tool.py"]}),
+        }},
+    ]
+    steps = [
+        {"type": "PLANNER_RESPONSE", "tool_calls": read_calls + commands},
+        {"type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "run_command", "args": {"CommandLine":
+                "python3 weekly_skill_rule_audit.py --json read-only/scripts/tool.py"}},
+        ]},
+        {"type": "USER_INPUT", "tool_calls": [
+            {"name": "run_command", "args": {"CommandLine": "python3 read-only/scripts/tool.py"}},
+        ]},
+    ]
+    transcript.write_text("".join(json.dumps(step) + "\n" for step in steps))
+    report = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert report["skills"]["script_backed_skills"] == ["read-only", "unread", "used"]
+    assert report["skills"]["script_skill_executions"] == {"used": 3}
+    assert report["skills"]["read_without_execution_skills"] == ["read-only"]

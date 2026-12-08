@@ -25,17 +25,15 @@ from surface_validator import (
 )
 from deploy_plugin import verify_source_bundle, CANONICAL_SOURCE
 
-ATTENTION_GUARD_DIR = Path("/Users/thanghoang/.gemini/config/plugins/attention-guard")
 AGENT_TRANSLATOR_DIR = Path("/Users/thanghoang/.gemini/config/plugins/agent-translator")
 
 
 def test_valid_plugin_surface_attention_guard():
-    assert ATTENTION_GUARD_DIR.is_dir()
-    ok, errs, census = validate_plugin_surface(ATTENTION_GUARD_DIR)
+    ok, errs, census = validate_plugin_surface(REPO_ROOT)
     assert ok is True, f"Surface errors in attention-guard: {errs}"
     assert len(errs) == 0
     assert census["valid"] is True
-    assert "git-worktree-sandbox" in census["skills"]
+    assert census["skills"] == []
     assert census["always_on_chars"] <= census["always_on_max"]
 
 

@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sqlite3
 import sys
 import time
@@ -19,12 +20,16 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from kubectl_guard import _split_shell_segments
 from surface_validator import (
     VALID_RULE_TRIGGERS,
     extract_frontmatter,
     is_always_on_rule,
     validate_plugin_surface,
 )
+
+SKILL_BODY_MAX_BYTES = 24000
+DEFAULT_ALWAYS_ON_BUDGET = 16000
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#?\s]+)\)")
@@ -110,7 +115,7 @@ def _audit_rules(config_root: Path, always_on_budget: int) -> tuple[dict[str, An
     )
 
 
-def _check_skill_links(skill_file: Path, config_root: Path) -> list[str]:
+def _check_skill_links(skill_file: Path, config_root: Path, *, warnings_out=None) -> list[str]:
     errs: list[str] = []
     text = skill_file.read_text(encoding="utf-8", errors="replace")
     fm = extract_frontmatter(text)
@@ -118,6 +123,12 @@ def _check_skill_links(skill_file: Path, config_root: Path) -> list[str]:
         errs.append(f"Skill {skill_file}: missing frontmatter 'name'")
     if not str(fm.get("description") or "").strip():
         errs.append(f"Skill {skill_file}: missing frontmatter 'description'")
+
+    _, body = _strip_frontmatter(text)
+    body_bytes = len(body.strip().encode("utf-8"))
+    if body_bytes > SKILL_BODY_MAX_BYTES:
+        messages = warnings_out if warnings_out is not None else errs
+        messages.append(f"Skill {skill_file}: body exceeds {SKILL_BODY_MAX_BYTES} bytes ({body_bytes})")
 
     skill_dir = skill_file.parent
     prose = _INLINE_CODE_RE.sub("", _FENCED_CODE_RE.sub("", text))
@@ -141,9 +152,12 @@ def _check_skill_links(skill_file: Path, config_root: Path) -> list[str]:
     return errs
 
 
-def _audit_skills_and_plugins(config_root: Path) -> tuple[dict[str, Any], list[str], dict[str, Path]]:
+def _audit_skills_and_plugins(
+    config_root: Path, extra_skills_dirs: Optional[list[Path]] = None
+) -> tuple[dict[str, Any], list[str], dict[str, Path], list[str]]:
     errors: list[str] = []
     known_skills: dict[str, Path] = {}
+    warnings: list[str] = []
 
     global_skills = config_root / "skills"
     if global_skills.is_dir():
@@ -179,7 +193,13 @@ def _audit_skills_and_plugins(config_root: Path) -> tuple[dict[str, Any], list[s
                 if not ok:
                     errors.extend(f"Plugin {pdir.name}: {e}" for e in p_errs)
 
-    return {"total_skills": len(known_skills), "plugins_audited": plugin_count}, errors, known_skills
+    for root in extra_skills_dirs or []:
+        for sf in sorted(root.expanduser().glob("*/SKILL.md")):
+            if sf.parent.name not in known_skills:
+                known_skills[sf.parent.name] = sf
+                errors.extend(_check_skill_links(sf, config_root, warnings_out=warnings))
+
+    return {"total_skills": len(known_skills), "plugins_audited": plugin_count}, errors, known_skills, warnings
 
 
 _AUDIT_NOISE_MARKERS = (
@@ -213,21 +233,79 @@ def _is_self_inspection_turn(entry: dict[str, Any]) -> bool:
     return True
 
 
+def _script_backed_skills(known_skills: dict[str, Path]) -> dict[str, list[str]]:
+    result = {}
+    for name, skill_file in known_skills.items():
+        scripts_dir = skill_file.parent / "scripts"
+        if scripts_dir.is_dir():
+            scripts = sorted(
+                path.name for path in scripts_dir.iterdir()
+                if path.is_file() and path.name not in {"__init__.py", "__pycache__"} and path.suffix != ".pyc"
+            )
+            if scripts:
+                result[name] = scripts
+    return result
+
+
+def _tool_commands(tool_call: dict[str, Any]) -> list[str]:
+    name = str(tool_call.get("name") or "").removeprefix("default_api:")
+    args = tool_call.get("args")
+    if not isinstance(args, dict):
+        return []
+    if name == "run_command":
+        return [str(args.get("CommandLine") or "")]
+    if name == "call_mcp_tool":
+        if args.get("ServerName") not in ("agy-fast_fast", "agy-fast") or args.get("ToolName") != "run_checks":
+            return []
+        args = args.get("Arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                return []
+    elif name != "mcp_agy-fast_fast_run_checks":
+        return []
+
+    commands = args.get("commands") if isinstance(args, dict) else None
+    if not isinstance(commands, list):
+        return []
+    return [str((item.get("command") if isinstance(item, dict) else item) or "") for item in commands]
+
+
+def _is_skill_test_command(segment: str) -> bool:
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    basenames = [os.path.basename(token) for token in tokens]
+    if "mutation_runner.py" in basenames and any(
+        token == "--target-file" or token.startswith("--target-file=") for token in tokens
+    ):
+        return True
+    return "pytest" in basenames and any(name.startswith("test_") for name in basenames)
+
+
 def _scan_transcripts(
     brain_root: Path,
     known_skills: dict[str, Path],
     days: int,
     min_repeat: int,
-) -> tuple[dict[str, int], list[dict[str, Any]], int]:
+    script_backed_skills: dict[str, list[str]],
+) -> tuple[dict[str, int], list[dict[str, Any]], int, dict[str, int]]:
     usage: Counter[str] = Counter()
+    script_execs: Counter[str] = Counter()
     cli_errors: Counter[str] = Counter()
     cutoff = time.time() - days * 86400
     scanned_files = 0
 
     if not brain_root.is_dir():
-        return {}, [], 0
+        return {}, [], 0, {}
 
     skill_names = sorted(known_skills.keys())
+    script_refs = {
+        name: re.compile(r"(?<![\w.-])" + re.escape(name) + r"/scripts/")
+        for name in script_backed_skills
+    }
     for tpath in sorted(brain_root.glob("*/.system_generated/logs/transcript.jsonl")):
         try:
             if tpath.stat().st_mtime < cutoff:
@@ -256,7 +334,9 @@ def _scan_transcripts(
                         ts = cutoff
                 if "/SKILL.md" in raw and isinstance(entry, dict):
                     for tc in entry.get("tool_calls", []) or []:
-                        args = tc.get("args") or {}
+                        if not isinstance(tc, dict) or not isinstance(tc.get("args"), dict):
+                            continue
+                        args = tc["args"]
                         pval = str(
                             args.get("Path") or args.get("path") or args.get("file_path") or ""
                         )
@@ -270,6 +350,20 @@ def _scan_transcripts(
                         continue
                     if etype == "PLANNER_RESPONSE":
                         skip_turn_outputs = _is_self_inspection_turn(entry)
+                        if script_refs and not is_audit_transcript and not skip_turn_outputs:
+                            for tc in entry.get("tool_calls") or []:
+                                if not isinstance(tc, dict):
+                                    continue
+                                for command in _tool_commands(tc):
+                                    segments = [
+                                        segment for segment in _split_shell_segments(command)
+                                        if not any(marker in segment for marker in _SELF_INSPECT_ARG_MARKERS)
+                                        and not _is_skill_test_command(segment)
+                                    ]
+                                    script_execs.update(
+                                        name for name, ref in script_refs.items()
+                                        if any(ref.search(segment) for segment in segments)
+                                    )
                         continue
                     if entry.get("status") == "RUNNING":
                         continue
@@ -304,7 +398,7 @@ def _scan_transcripts(
         for pat, cnt in sorted(cli_errors.items(), key=lambda kv: (-kv[1], kv[0]))
         if cnt >= min_repeat
     ]
-    return dict(usage), repeated, scanned_files
+    return dict(usage), repeated, scanned_files, dict(script_execs)
 
 
 def _query_denials(db_path: Path, days: int) -> dict[str, Any]:
@@ -339,8 +433,9 @@ def run_weekly_audit(
     brain_root: Optional[Path] = None,
     db_path: Optional[Path] = None,
     days: int = 7,
-    always_on_budget: int = 8000,
+    always_on_budget: int = DEFAULT_ALWAYS_ON_BUDGET,
     min_repeat: int = 2,
+    extra_skills_dirs: Optional[list[Path]] = None,
 ) -> dict[str, Any]:
     cfg = (config_root or Path("~/.gemini/config").expanduser()).resolve()
     brain = (brain_root or Path("~/.gemini/antigravity/brain").expanduser()).resolve()
@@ -348,8 +443,13 @@ def run_weekly_audit(
     db = (db_path or (app_data / "attention_guard.db")).resolve()
 
     rules_info, rule_errors = _audit_rules(cfg, always_on_budget=always_on_budget)
-    skills_info, skill_errors, known_skills = _audit_skills_and_plugins(cfg)
-    usage, repeated_cli_errors, transcripts_scanned = _scan_transcripts(brain, known_skills, days, min_repeat)
+    if extra_skills_dirs is None:
+        extra_skills_dirs = [Path("~/.agents/skills").expanduser().resolve()] if config_root is None else []
+    skills_info, skill_errors, known_skills, skill_warnings = _audit_skills_and_plugins(cfg, extra_skills_dirs)
+    script_backed_skills = _script_backed_skills(known_skills)
+    usage, repeated_cli_errors, transcripts_scanned, script_execs = _scan_transcripts(
+        brain, known_skills, days, min_repeat, script_backed_skills,
+    )
     unused_skills = sorted(name for name in known_skills if usage.get(name, 0) == 0)
     denials = _query_denials(db, days)
 
@@ -357,11 +457,17 @@ def run_weekly_audit(
     return {
         "valid": len(all_errors) == 0,
         "errors": all_errors,
+        "warnings": skill_warnings,
         "rules": rules_info,
         "skills": {
             **skills_info,
             "skill_usage": usage,
             "unused_skills": unused_skills,
+            "script_backed_skills": sorted(script_backed_skills),
+            "script_skill_executions": script_execs,
+            "read_without_execution_skills": sorted(
+                name for name in script_backed_skills if usage.get(name, 0) > 0 and script_execs.get(name, 0) == 0
+            ),
         },
         "transcripts_scanned": transcripts_scanned,
         "repeated_cli_errors": repeated_cli_errors,
@@ -375,7 +481,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--brain-root", type=Path, default=None)
     parser.add_argument("--db-path", type=Path, default=None)
     parser.add_argument("--days", type=int, default=7)
-    parser.add_argument("--always-on-budget", type=int, default=8000)
+    parser.add_argument("--always-on-budget", type=int, default=DEFAULT_ALWAYS_ON_BUDGET)
+    parser.add_argument("--extra-skills-dir", type=Path, action="append")
     parser.add_argument("--min-repeat", type=int, default=2)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -387,6 +494,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         days=args.days,
         always_on_budget=args.always_on_budget,
         min_repeat=args.min_repeat,
+        extra_skills_dirs=args.extra_skills_dir,
     )
     if args.json:
         print(json.dumps(report, indent=2))
@@ -395,7 +503,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"Weekly Audit valid={report['valid']} always_on={report['rules']['always_on_injected_chars']}"
             f"/{report['rules']['always_on_budget']} skills={report['skills']['total_skills']} "
             f"unused={len(report['skills']['unused_skills'])} repeated_cli={len(report['repeated_cli_errors'])} "
-            f"errors={len(report['errors'])}"
+            f"errors={len(report['errors'])} warnings={len(report.get('warnings', []))}"
         )
     return 0 if report["valid"] else 1
 

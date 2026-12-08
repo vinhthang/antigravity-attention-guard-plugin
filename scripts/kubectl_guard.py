@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Iterator
 from typing import Optional
 
 DEFAULT_CONFIG_PATH = os.path.expanduser("~/.gemini/config/kubectl-guard.json")
@@ -89,23 +90,14 @@ _EXEC_MUTATION_BINS = frozenset(
 )
 
 _EXEC_SQL_MUTATION_RE = re.compile(r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE)\b", re.IGNORECASE)
-_SQL_OR_SHELL_BINS = frozenset({"psql", "mysql", "mariadb", "sqlite3", "mongosh", "redis-cli", "sh", "bash", "zsh"})
-_PULSARCTL_MUTATING_SUBCMDS = frozenset(
-    {
-        "clear-backlog",
-        "delete",
-        "create",
-        "update",
-        "unload",
-        "reset-cursor",
-        "upload",
-        "truncate",
-        "expire-messages",
-        "skip",
-    }
-)
 _INPLACE_EDIT_RE = re.compile(r"\b(?:sed|perl)\s+[^;&|]*-i\b")
-_REDIRECT_RE = re.compile(r"(?:\d*>>?|\&>>?)\s*(\S+)")
+_SQL_OR_SHELL_BINS = frozenset(
+    {"psql", "mysql", "mariadb", "sqlite3", "mongosh", "redis-cli", "sh", "bash", "zsh"}
+)
+_PULSARCTL_MUTATING_SUBCMDS = frozenset({
+    "clear-backlog", "delete", "create", "update", "unload", "reset-cursor",
+    "upload", "truncate", "expire-messages", "skip",
+})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(.*)$")
 
 
@@ -115,6 +107,7 @@ def _split_shell_segments(cmd_str: str) -> list[str]:
     buf: list[str] = []
     quote: Optional[str] = None
     escaped = False
+    last_redirect = -2
     n = len(cmd_str)
     i = 0
     while i < n:
@@ -131,6 +124,11 @@ def _split_shell_segments(cmd_str: str) -> list[str]:
             elif quote == ch:
                 quote = None
             buf.append(ch)
+        elif quote is None and ch == "&" and (
+            i == last_redirect + 1
+            or cmd_str[i + 1 : i + 2] == ">"
+        ):
+            buf.append(ch)
         elif quote is None and ch in (";", "&", "|", "\n"):
             seg = "".join(buf).strip()
             if seg:
@@ -139,12 +137,89 @@ def _split_shell_segments(cmd_str: str) -> list[str]:
             if ch in ("&", "|") and i + 1 < n and cmd_str[i + 1] == ch:
                 i += 1
         else:
+            if quote is None and ch == ">":
+                last_redirect = i
             buf.append(ch)
         i += 1
     tail = "".join(buf).strip()
     if tail:
         segments.append(tail)
     return segments
+
+
+def _output_redirects(shell_str: str) -> Iterator[tuple[int, int, str, bool]]:
+    """Yield unquoted output redirects as (start, end, raw target, fd duplication)."""
+    quote = None
+    i = 0
+    while i < len(shell_str):
+        char = shell_str[i]
+        if char == "\\" and quote != "'":
+            i += 2
+            continue
+        if char in ("'", '"'):
+            if quote is None:
+                quote = char
+            elif quote == char:
+                quote = None
+        combined = shell_str.startswith("&>", i)
+        if quote is not None or (char != ">" and not combined):
+            i += 1
+            continue
+
+        start = i
+        if combined:
+            i += 1
+        else:
+            while start > 0 and shell_str[start - 1] in "0123456789":
+                start -= 1
+            if start > 0 and shell_str[start - 1] not in " \t;|&":
+                start = i
+        i += 1
+        if shell_str[i : i + 1] == ">":
+            i += 1
+        fd_duplication = shell_str[i : i + 1] == "&"
+        if fd_duplication:
+            i += 1
+        while i < len(shell_str) and shell_str[i] in " \t":
+            i += 1
+        target_start = i
+        while i < len(shell_str):
+            char = shell_str[i]
+            if char == "\\" and quote != "'":
+                i = min(i + 2, len(shell_str))
+                continue
+            if char in ("'", '"'):
+                if quote is None:
+                    quote = char
+                elif quote == char:
+                    quote = None
+            elif quote is None and (char.isspace() or char in ";|&<>"):
+                break
+            i += 1
+        yield start, i, shell_str[target_start:i], fd_duplication
+
+
+def _has_unquoted_mutating_redirect(shell_str: str) -> bool:
+    for _, _, raw_target, fd_duplication in _output_redirects(shell_str):
+        if fd_duplication and re.fullmatch(r"[0-9]+|-", raw_target):
+            continue
+        try:
+            target = "".join(shlex.split(raw_target))
+        except ValueError:
+            target = raw_target
+        if target and target != "/dev/null":
+            return True
+    return False
+
+
+def _strip_host_redirects(seg: str) -> str:
+    parts = []
+    last_end = 0
+    for start, end, _, _ in _output_redirects(seg):
+        parts.append(seg[last_end:start])
+        last_end = end
+    parts.append(seg[last_end:])
+    return " ".join(parts)
 
 
 def _load_policy() -> tuple[Optional[dict], Optional[str]]:
@@ -169,41 +244,47 @@ def _load_policy() -> tuple[Optional[dict], Optional[str]]:
     }, None
 
 
-def _is_exec_mutating(exec_tokens: list[str]) -> bool:
-    """Return True if remote exec command contains mutating file, process, DB, or pulsarctl ops."""
-    if not exec_tokens:
+def _is_exec_mutating(exec_tokens: list[str], *, from_shell_string: bool = False) -> bool:
+    """Check remote argv directly and interpret redirections only in shell strings."""
+    if from_shell_string:
+        for sub in _split_shell_segments(" ".join(exec_tokens)):
+            if _has_unquoted_mutating_redirect(sub) or _INPLACE_EDIT_RE.search(sub):
+                return True
+            sub = _strip_host_redirects(sub)
+            try:
+                tokens = shlex.split(sub)
+            except ValueError:
+                tokens = sub.split()
+            if _is_exec_mutating(tokens):
+                return True
         return False
-    joined = " ".join(exec_tokens)
-    for sub in _split_shell_segments(joined):
-        for match in _REDIRECT_RE.finditer(sub):
-            target = match.group(1).strip("'\"")
-            if target != "/dev/null":
-                return True
-        if _INPLACE_EDIT_RE.search(sub):
-            return True
-        try:
-            sub_toks = shlex.split(sub)
-        except Exception:
-            sub_toks = sub.split()
-        while sub_toks and _ENV_ASSIGN_RE.match(sub_toks[0]):
-            sub_toks.pop(0)
-        if not sub_toks:
-            continue
-        cmd_bin = os.path.basename(sub_toks[0])
-        if cmd_bin in _EXEC_MUTATION_BINS:
-            return True
-        if cmd_bin == "pulsarctl":
-            pos = [t.lower() for t in sub_toks[1:5] if not t.startswith("-")]
-            if any(tok in _PULSARCTL_MUTATING_SUBCMDS for tok in pos[:2]):
-                return True
-            continue
-        if cmd_bin in _SQL_OR_SHELL_BINS and _EXEC_SQL_MUTATION_RE.search(sub):
-            return True
-        if cmd_bin in ("sh", "bash", "zsh") and "-c" in sub_toks:
-            idx = sub_toks.index("-c")
-            if idx + 1 < len(sub_toks) and _is_exec_mutating([sub_toks[idx + 1]]):
-                return True
-    return False
+
+    index = 0
+    while index < len(exec_tokens) and _ENV_ASSIGN_RE.match(exec_tokens[index]):
+        index += 1
+    if index < len(exec_tokens) and os.path.basename(exec_tokens[index]) == "env":
+        index += 1
+        while index < len(exec_tokens) and (
+            exec_tokens[index].startswith("-") or _ENV_ASSIGN_RE.match(exec_tokens[index])
+        ):
+            index += 1
+    sub_toks = exec_tokens[index:]
+    if not sub_toks:
+        return False
+
+    cmd_bin = os.path.basename(sub_toks[0])
+    if cmd_bin in _EXEC_MUTATION_BINS:
+        return True
+    if cmd_bin in ("sed", "perl") and any(arg.startswith("-i") for arg in sub_toks[1:]):
+        return True
+    if cmd_bin == "pulsarctl":
+        positionals = [arg.lower() for arg in sub_toks[1:5] if not arg.startswith("-")]
+        return any(arg in _PULSARCTL_MUTATING_SUBCMDS for arg in positionals[:2])
+    if cmd_bin in ("sh", "bash", "zsh") and "-c" in sub_toks:
+        script_index = sub_toks.index("-c") + 1
+        if script_index < len(sub_toks):
+            return _is_exec_mutating([sub_toks[script_index]], from_shell_string=True)
+    return cmd_bin in _SQL_OR_SHELL_BINS and bool(_EXEC_SQL_MUTATION_RE.search(" ".join(sub_toks[1:])))
 
 
 def _read_kubeconfig_context(kubeconfig_override: Optional[str], inline_kubeconfig: Optional[str]) -> Optional[str]:
@@ -261,6 +342,7 @@ def check_kubectl_mutation(cmd_str: str) -> Optional[str]:
 
     clean_cmd = re.sub(r"\\\r?\n", " ", cmd_str)
     for seg in _split_shell_segments(clean_cmd):
+        seg = _strip_host_redirects(seg)
         try:
             tokens = shlex.split(seg)
         except Exception:

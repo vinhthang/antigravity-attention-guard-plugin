@@ -1,8 +1,8 @@
 {
   "name": "attention-guard",
   "displayName": "Attention Guard",
-  "version": "2.0.0",
-  "description": "Multi-agent context governance, subagent lifecycle enforcement, and attention protection for Google Antigravity.",
+  "version": "3.0.0",
+  "description": "Stateless safety guards for native Antigravity and agy-fast tools, with local denial diagnostics and weekly skill and rule audits.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Sam Hoang",
@@ -11,8 +11,8 @@
   "homepage": "https://github.com/vinhthang/antigravity-attention-guard-plugin",
   "repository": "https://github.com/vinhthang/antigravity-attention-guard-plugin",
   "suggestedPrompts": [
-    "Review the active subagent delegation lifecycle and ledger metrics",
-    "Run system diagnostics on installed plugins and Attention Guard ledger",
-    "Plan a multi-step feature implementation using subagents in isolated worktrees"
+    "Check whether a tool call would violate Attention Guard safety rules",
+    "Show Attention Guard denial diagnostics for this conversation",
+    "Run the weekly skill and rule audit and review script-backed skill usage"
   ]
 }

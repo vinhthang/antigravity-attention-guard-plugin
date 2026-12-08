@@ -99,73 +99,22 @@ def main():
         if not args.json:
             print(f"Diagnostics for Conversation ID: {conv_id}\n" + "-" * 50)
         try:
-            events = conn.execute(
-                "SELECT event_id, type, payload, created_at FROM events WHERE event_id LIKE ? ORDER BY created_at ASC",
-                (f"{conv_id}_%",),
-            ).fetchall()
+            conn.execute("PRAGMA case_sensitive_like = ON")
+            prefix = conv_id.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            denied = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE type = 'PRIMARY_TOOL_DENIED' AND event_id LIKE ? ESCAPE '!'",
+                (f"{prefix}!_%",),
+            ).fetchone()[0]
         except sqlite3.Error as e:
             if args.json:
                 print(json.dumps({"error": f"Database query error: {e}"}))
             else:
                 print(f"Database query error: {e}")
             return
-
-        if not events:
-            if args.json:
-                print(json.dumps({}))
-            else:
-                print("No events found.")
-            return
-
-        workers = set()
-        worker_tokens = []
-        max_depth = 0
-        denied = 0
-        breaker_trips = 0
-        for row in events:
-            _, ev_type, payload_str, _ = row
-            payload = {}
-            if payload_str:
-                try:
-                    parsed = json.loads(payload_str)
-                    if isinstance(parsed, dict):
-                        payload = parsed
-                except Exception as exc:
-                    _ = exc
-            if ev_type == "WORK_PREPARED":
-                tok = payload.get("token")
-                if tok:
-                    workers.add(tok)
-                    worker_tokens.append(tok)
-                max_depth = max(max_depth, int(payload.get("remaining_depth", 0) or 0))
-            elif ev_type == "PRIMARY_TOOL_DENIED":
-                denied += 1
-            elif ev_type == "BREAKER_STATE_CHANGE":
-                breaker_trips += 1
-
-        duplicate_tokens = sorted({t for t in worker_tokens if t and worker_tokens.count(t) > 1})
-        budget_ok = len(duplicate_tokens) == 0
-
-        res = {
-            "workers": len(workers),
-            "depth": max_depth,
-            "denied_actions": denied,
-            "breaker_trips": breaker_trips,
-            "duplicate_tokens": duplicate_tokens,
-            "budget_ok": budget_ok,
-        }
-
         if args.json:
-            print(json.dumps(res))
+            print(json.dumps({"denied_actions": denied}))
         else:
-            print(
-                f"Workers: {len(workers)} prepared\n"
-                f"Depth: {max_depth}\n"
-                f"Denied Actions: {denied}\n"
-                f"Breaker Trips: {breaker_trips}\n"
-                f"Duplicate Tokens: {duplicate_tokens}\n"
-                f"Budget OK: {budget_ok}"
-            )
+            print(f"Denied Actions: {denied}")
     finally:
         conn.close()
 

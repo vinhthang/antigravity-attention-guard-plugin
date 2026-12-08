@@ -179,6 +179,14 @@ def test_chains_and_pipelines_checked_per_segment(tmp_path, monkeypatch):
         "kubectl exec -n qa2 pod-1 -- ps aux",
         'kubectl exec -n qa2 pod-1 -- sh -c "curl -s localhost:8080/health 2>/dev/null"',
         'kubectl exec -n qa2 pod-1 -- psql -c "SELECT count(*) FROM alerts"',
+        "kubectl exec pod -- pulsarctl topics stats persistent://private/Alert/Update",
+        'kubectl exec pod -- psql -c "SELECT * FROM alerts WHERE score >= 10" 2>/tmp/err',
+        'kubectl exec pod -- mongosh --eval "items.find(x => x.size > 0)"',
+        "kubectl exec pod -- curl -s localhost:8080 > /tmp/local.json",
+        "kubectl exec pod -- echo DELETE FROM users",
+        """kubectl exec pod -- sh -c 'psql -c "SELECT * FROM alerts WHERE score > 1" >&2'""",
+        """kubectl exec pod -- sh -c 'echo "a>b" 2>&1 >&-'""",
+        r"""kubectl exec pod -- sh -c 'echo a\>b >>/dev/null'""",
     ],
 )
 def test_readonly_kubectl_exec_allowed(tmp_path, monkeypatch, cmd):
@@ -195,6 +203,11 @@ def test_readonly_kubectl_exec_allowed(tmp_path, monkeypatch, cmd):
         "kubectl exec -n qa2 pod-1 -- sed -i 's/a/b/' app.conf",
         'kubectl exec -n qa2 pod-1 -- psql -c "DELETE FROM users"',
         "kubectl exec -n qa2 pod-1 -- systemctl restart app",
+        "kubectl exec pod -- pulsarctl subscriptions clear-backlog persistent://private/Alert/Update",
+        "kubectl exec pod -- ENV=prod /usr/bin/env -i MODE=admin chmod 755 /app/run.sh",
+        "kubectl exec pod -- env psql -c 'DELETE FROM users'",
+        """kubectl exec pod -- env sh -c 'bash -c "echo x 2>>/tmp/remote.err"'""",
+        """kubectl exec pod -- sh -c 'echo x 2>&1 >>/tmp/remote'""",
     ],
 )
 def test_mutating_kubectl_exec_blocked_on_corporate_allowed_on_lab(tmp_path, monkeypatch, cmd):
@@ -228,28 +241,10 @@ def test_split_shell_segments_quotes_and_exec_nested_shell(tmp_path, monkeypatch
     segs = kubectl_guard._split_shell_segments('echo "a;b" && echo \'c"d|e\' | cat &')
     assert segs == ['echo "a;b"', "echo 'c\"d|e'", "cat"]
     assert kubectl_guard._split_shell_segments("cmd1 | cmd2") == ["cmd1", "cmd2"]
+    assert kubectl_guard._split_shell_segments(r"echo a\\>&1 && echo ok") == [r"echo a\\>&1", "echo ok"]
+    assert kubectl_guard._strip_host_redirects(r"echo a\&>/tmp/out").strip() == r"echo a\&"
 
     policy = _write_policy(tmp_path)
     monkeypatch.setenv("AGY_KUBECTL_GUARD_CONFIG", str(policy))
     assert kubectl_guard.check_kubectl_mutation('kubectl exec -n qa2 pod-1 -- sh -c "chmod 755 /app/run.sh"') is not None
     assert kubectl_guard.check_kubectl_mutation("kubectl exec -n qa2 pod-1 -- sh -c") is None
-
-
-def test_pulsarctl_readonly_stats_with_update_topic_allowed_and_clear_backlog_blocked(tmp_path, monkeypatch):
-    policy = _write_policy(tmp_path)
-    monkeypatch.setenv("AGY_KUBECTL_GUARD_CONFIG", str(policy))
-    corp_cfg = _write_kubeconfig(tmp_path / "corp.yaml", "qa2")
-    monkeypatch.setenv("KUBECONFIG", str(corp_cfg))
-
-    assert (
-        kubectl_guard.check_kubectl_mutation(
-            "kubectl exec -n qa2 pulsar-0 -- pulsarctl topics stats persistent://private/Alert/Update -o json"
-        )
-        is None
-    )
-    assert (
-        kubectl_guard.check_kubectl_mutation(
-            "kubectl exec -n qa2 pulsar-0 -- pulsarctl subscriptions clear-backlog -s sub1 persistent://private/Alert/Data"
-        )
-        is not None
-    )

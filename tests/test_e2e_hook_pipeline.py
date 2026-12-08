@@ -1,364 +1,16 @@
-#!/usr/bin/env python3
-"""Cross-Plugin End-to-End Hook Pipeline & Ecosystem Audit Integration Tests (REQ-014, REQ-015).
-
-Tests the complete Antigravity 2.0 Primary Agent + Subagent lifecycle across:
-- PreInvocation: attention-refresh.py
-- PreToolUse: spec-gate.py, enforce-delegation.py, inject-rules.py
-- PostToolUse: record-tool-result.py
-- Stop: attention-check.py (with NO_TOOL_CALL, subagent token transitions, and Walkthrough Gate)
-- Ecosystem Audit CLI: system_audit.py
-"""
-
-from __future__ import annotations
-
-import importlib.util
 import io
 import json
-import os
-import re
 import sqlite3
 import sys
 import time
-import uuid
 from pathlib import Path
-from typing import Any, Dict
 
-import pytest
-
-# Ensure scripts dir is on sys.path
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "scripts"
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-import common
 from ledger import Ledger
+import system_audit as system_audit_mod
 
-
-def _load_script_module(name: str, filename: str):
-    script_path = SCRIPTS_DIR / filename
-    spec = importlib.util.spec_from_file_location(name, str(script_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load module from {script_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-enforce_mod = _load_script_module("enforce_delegation_e2e", "enforce-delegation.py")
-inject_mod = _load_script_module("inject_rules_e2e", "inject-rules.py")
-system_audit_mod = _load_script_module("system_audit_e2e", "system_audit.py")
-
-
-def run_hook(mod: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
-    stdin = io.StringIO(json.dumps(payload))
-    stdout = io.StringIO()
-    mod.main(argv=["test"], stdin=stdin, stdout=stdout)
-    out_str = stdout.getvalue().strip()
-    return json.loads(out_str) if out_str else {}
-
-
-@pytest.fixture
-def e2e_env(tmp_path, monkeypatch):
-    """Set up an isolated test environment with temporary AGY_APP_DATA_DIR and workspace."""
-    app_data_dir = tmp_path / "app_data"
-    app_data_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("AGY_APP_DATA_DIR", str(app_data_dir))
-
-    ws_dir = tmp_path / "workspace"
-    ws_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("AGY_ACTIVE_WORKSPACE", str(ws_dir))
-
-    # Scaffold valid docs/specs/INDEX.md and approved spec package
-    specs_dir = ws_dir / "docs" / "specs" / "test-feature"
-    specs_dir.mkdir(parents=True, exist_ok=True)
-
-    index_file = ws_dir / "docs" / "specs" / "INDEX.md"
-    index_file.write_text(
-        "# Specification Catalog\n\n"
-        "| Feature ID | Title | Status | Requirement Range | Key Decisions | Spec Path |\n"
-        "|---|---|---|---|---|---|\n"
-        "| test-feature | Test Feature | In-Progress | REQ-001 | ADR-001 | [spec.md](test-feature/spec.md) |\n",
-        encoding="utf-8",
-    )
-
-    (specs_dir / "spec.md").write_text("# Spec\n\n### `REQ-001` — Feature Spec\n- Acceptance criteria.\n", encoding="utf-8")
-    (specs_dir / "design.md").write_text("# Design\nREQ-001 architectural design.\n", encoding="utf-8")
-    (specs_dir / "tasks.md").write_text("# Tasks\n- [ ] Task 1 covering REQ-001\n", encoding="utf-8")
-    (specs_dir / "decisions.md").write_text("# Decisions\n## ADR-001: Decision covering REQ-001\n", encoding="utf-8")
-
-    ledger_db = app_data_dir / "attention_guard.db"
-    ledger = Ledger(db_path=str(ledger_db))
-
-    return {
-        "app_data_dir": app_data_dir,
-        "ws_dir": ws_dir,
-        "ledger": ledger,
-        "ledger_db": ledger_db,
-    }
-
-
-# ============================================================================
-# Test 1: Full Primary + Subagent Lifecycle with NO_TOOL_CALL (REQ-014, REQ-015)
-# ============================================================================
-
-def test_full_primary_and_subagent_lifecycle_lean_v2(e2e_env):
-    """Verify the Lean v2.0.0 PreToolUse pipeline across Primary Agent and Subagent:
-
-    (a) enforce-delegation.py + inject-rules.py on flat invoke_subagent (preserving Model).
-    (b) Subagent step_index=0 token claim + edit_file + run_command + send_message.
-    (c) Token claimed_by and WORK_CLAIMED event recorded in Ledger.
-    """
-    app_data_dir = e2e_env["app_data_dir"]
-    ws_dir = e2e_env["ws_dir"]
-    ledger = e2e_env["ledger"]
-
-    primary_conv_id = f"primary-{uuid.uuid4().hex[:8]}"
-    primary_transcript = app_data_dir / "brain" / primary_conv_id / "transcript.jsonl"
-    primary_transcript.parent.mkdir(parents=True, exist_ok=True)
-    primary_transcript.write_text(
-        json.dumps({"step_index": 0, "source": "USER", "type": "USER_INPUT", "content": "Implement feature"}) + "\n",
-        encoding="utf-8",
-    )
-
-    invoke_args = {
-        "TypeName": "self",
-        "Role": "Executor",
-        "Model": "inherit",
-        "Prompt": "Implement feature code in src/app.py",
-    }
-    primary_payload = {
-        "tool_name": "invoke_subagent",
-        "tool_call": {"name": "invoke_subagent", "args": invoke_args},
-        "toolCall": {"name": "invoke_subagent", "args": invoke_args},
-        "modelName": "claude-opus-4.6",
-        "cwd": str(ws_dir),
-        "workspacePaths": [str(ws_dir)],
-        "conversationId": primary_conv_id,
-        "transcriptPath": str(primary_transcript),
-        "stepIdx": 0,
-    }
-
-    enf_res = run_hook(enforce_mod, primary_payload)
-    assert enf_res.get("decision") == "allow", f"enforce-delegation rejected: {enf_res}"
-
-    inj_res = run_hook(inject_mod, primary_payload)
-    assert inj_res.get("decision") == "allow", f"inject-rules rejected: {inj_res}"
-    assert "overwrite" in inj_res, "inject-rules must provide overwrite dictionary"
-    overwrite = inj_res["overwrite"]
-    assert overwrite.get("Model") == "inherit", "Lean v2 preserves explicit Model='inherit'"
-
-    injected_prompt = overwrite.get("Prompt", "")
-    assert "[ANTIGRAVITY_TOKEN:" in injected_prompt
-    token_match = re.search(r"\[ANTIGRAVITY_TOKEN:([a-f0-9\-]+)\]", injected_prompt)
-    assert token_match is not None
-    token = token_match.group(1)
-
-    subagent_conv_id = f"subagent-{token[:8]}"
-    subagent_transcript = app_data_dir / "brain" / subagent_conv_id / "transcript.jsonl"
-    subagent_transcript.parent.mkdir(parents=True, exist_ok=True)
-    subagent_transcript.write_text(
-        json.dumps({
-            "step_index": 0,
-            "source": "SYSTEM",
-            "type": "SYSTEM_MESSAGE",
-            "content": f"<SYSTEM_MESSAGE>[ANTIGRAVITY_TOKEN:{token}]\nYou are a subagent.</SYSTEM_MESSAGE>",
-        }) + "\n",
-        encoding="utf-8",
-    )
-
-    sub_edit_payload = {
-        "tool_name": "edit_file",
-        "toolCall": {
-            "name": "edit_file",
-            "args": {"Path": "src/app.py", "Target": "pass", "Replacement": "return True"},
-        },
-        "conversationId": subagent_conv_id,
-        "transcriptPath": str(subagent_transcript),
-    }
-    assert run_hook(enforce_mod, sub_edit_payload).get("decision") == "allow"
-
-    sub_cmd_payload = {
-        "tool_name": "run_command",
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "rtk pytest tests/ -v"}},
-        "conversationId": subagent_conv_id,
-        "transcriptPath": str(subagent_transcript),
-    }
-    assert run_hook(enforce_mod, sub_cmd_payload).get("decision") == "allow"
-
-    sub_msg_payload = {
-        "tool_name": "send_message",
-        "toolCall": {
-            "name": "send_message",
-            "args": {"Recipient": primary_conv_id, "Message": "Implemented feature; 5/5 tests passed."},
-        },
-        "conversationId": subagent_conv_id,
-        "transcriptPath": str(subagent_transcript),
-    }
-    assert run_hook(enforce_mod, sub_msg_payload).get("decision") == "allow"
-
-    with ledger._get_connection() as conn:
-        tok_row = conn.execute("SELECT claimed, claimed_by FROM tokens WHERE token_id = ?", (token,)).fetchone()
-        assert tok_row is not None and tok_row[0] == 1
-        assert tok_row[1] == subagent_conv_id
-
-        sub_events = [
-            r[0]
-            for r in conn.execute(
-                "SELECT type FROM events WHERE event_id LIKE ? ORDER BY created_at ASC",
-                (f"{subagent_conv_id}_%",),
-            ).fetchall()
-        ]
-        assert "WORK_CLAIMED" in sub_events
-
-
-# ============================================================================
-# Test 2: Step 0 sender=<uuid> Subagent Fallback (REQ-014)
-# ============================================================================
-
-def test_step0_sender_subagent_fallback(tmp_path, monkeypatch):
-    """Verify common.is_subagent recognizes subagents via step_index=0 sender=<parent_uuid> fallback."""
-    tpath = tmp_path / "transcript_sender.jsonl"
-    parent_uuid = str(uuid.uuid4())
-    child_conv_id = f"child-{uuid.uuid4().hex[:8]}"
-
-    # 1. Valid sender fallback step 0
-    tpath.write_text(
-        json.dumps({
-            "step_index": 0,
-            "source": "SYSTEM",
-            "type": "SYSTEM_MESSAGE",
-            "content": f"[Message] timestamp=2026-10-21T03:59:37Z sender={parent_uuid} priority=HIGH content={{}}",
-        }) + "\n",
-        encoding="utf-8",
-    )
-
-    data = {"transcriptPath": str(tpath), "conversationId": child_conv_id}
-    is_sub, is_ver, depth, p_conv, p_turn = common.is_subagent(data)
-    assert is_sub is True, "Must identify as subagent via step 0 sender fallback"
-    assert is_ver is False, "Fallback subagents are unverified (no cryptographic token claimed)"
-    assert depth == 0
-    assert p_conv == parent_uuid
-    assert p_turn == "0"
-
-    # 2. Self-message (sender == conv_id) must NOT be identified as subagent
-    data_self = {"transcriptPath": str(tpath), "conversationId": parent_uuid}
-    is_sub_self, _, _, _, _ = common.is_subagent(data_self)
-    assert is_sub_self is False, "Self-message sender == conv_id must not identify as subagent"
-
-    # 3. Fallback disabled via AGY_DISABLE_SENDER_FALLBACK=1
-    monkeypatch.setenv("AGY_DISABLE_SENDER_FALLBACK", "1")
-    is_sub_dis, _, _, _, _ = common.is_subagent(data)
-    assert is_sub_dis is False, "Sender fallback must be disabled when AGY_DISABLE_SENDER_FALLBACK=1"
-
-
-# ============================================================================
-# Test 3: Subagent Doom-Loop & Test-Tampering E2E (REQ-008, REQ-009)
-# ============================================================================
-
-def test_subagent_doom_loop_and_test_tampering_e2e(tmp_path, monkeypatch):
-    """Verify test-tampering detection and subagent doom-loop circuit breaker:
-
-    - edit_file introducing skip marker to tests/test_x.py is denied.
-    - 3 consecutive identical run_command executions trigger doom-loop circuit breaker.
-    - Intervening edit_file resets the counter and allows subsequent run_command.
-    """
-    app_data_dir = tmp_path / "app_data"
-    app_data_dir.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setenv("AGY_APP_DATA_DIR", str(app_data_dir))
-
-    ledger_db = app_data_dir / "attention_guard.db"
-    ledger = Ledger(db_path=str(ledger_db))
-
-    token = str(uuid.uuid4())
-    subagent_conv_id = f"subagent-doom-{uuid.uuid4().hex[:8]}"
-
-    # Setup ledger with WORK_PREPARED
-    ledger.insert_event(
-        "parent", "0", "PreToolUse", "0", token, "WORK_PREPARED",
-        json.dumps({
-            "token": token,
-            "may_delegate": False,
-            "remaining_depth": 0,
-            "parent_conv_id": "parent",
-            "parent_turn_id": "0",
-        }),
-    )
-    ledger.issue_token(token, may_delegate=False, remaining_depth=0, parent_conv_id="parent")
-
-    tpath = app_data_dir / "brain" / subagent_conv_id / "transcript.jsonl"
-    tpath.parent.mkdir(parents=True, exist_ok=True)
-    tpath.write_text(
-        json.dumps({
-            "step_index": 0,
-            "source": "SYSTEM",
-            "type": "SYSTEM_MESSAGE",
-            "content": f"<SYSTEM_MESSAGE>[ANTIGRAVITY_TOKEN:{token}]\nYou are a subagent.</SYSTEM_MESSAGE>",
-        }) + "\n",
-        encoding="utf-8",
-    )
-
-    # 1. Test tampering check on test file (concatenate marker to avoid self-triggering static guard)
-    skip_marker = "pytest." + "skip('bypassing test')"
-    tamper_payload = {
-        "tool_name": "edit_file",
-        "toolCall": {
-            "name": "edit_file",
-            "args": {
-                "Path": "tests/test_calculator.py",
-                "Target": "def test_add():",
-                "Replacement": f"def test_add():\n    {skip_marker}",
-            },
-        },
-        "conversationId": subagent_conv_id,
-        "transcriptPath": str(tpath),
-    }
-    tamper_res = run_hook(enforce_mod, tamper_payload)
-    assert tamper_res.get("decision") == "deny"
-    assert "Test tampering detected" in tamper_res.get("reason", "")
-
-    # 2. 3 consecutive identical run_command executions
-    cmd_payload = {
-        "tool_name": "run_command",
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "rtk pytest tests/ -v"}},
-        "conversationId": subagent_conv_id,
-        "transcriptPath": str(tpath),
-    }
-
-    # Run 1: allow
-    res1 = run_hook(enforce_mod, cmd_payload)
-    assert res1.get("decision") == "allow", f"Run 1 rejected: {res1}"
-
-    # Run 2: allow
-    res2 = run_hook(enforce_mod, cmd_payload)
-    assert res2.get("decision") == "allow", f"Run 2 rejected: {res2}"
-
-    # Run 3: must be DENIED by doom-loop circuit breaker
-    res3 = run_hook(enforce_mod, cmd_payload)
-    assert res3.get("decision") == "deny", f"Run 3 should have been denied, got: {res3}"
-    assert "Subagent doom-loop circuit breaker" in res3.get("reason", "")
-
-    # 3. Intervening edit_file resets circuit breaker counter
-    intervening_edit = {
-        "tool_name": "edit_file",
-        "toolCall": {
-            "name": "edit_file",
-            "args": {"Path": "src/fix.py", "Target": "x = 1", "Replacement": "x = 2"},
-        },
-        "conversationId": subagent_conv_id,
-        "transcriptPath": str(tpath),
-    }
-    res_edit = run_hook(enforce_mod, intervening_edit)
-    assert res_edit.get("decision") == "allow", f"Intervening edit rejected: {res_edit}"
-
-    # 4. Next run_command is permitted after the reset
-    res4 = run_hook(enforce_mod, cmd_payload)
-    assert res4.get("decision") == "allow", f"Run after file edit reset rejected: {res4}"
-
-
-# ============================================================================
-# Test 4: Ecosystem Audit CLI & SQLite Ledger Repair (REQ-015)
-# ============================================================================
 
 def test_ecosystem_audit_cli_and_ledger_repair(tmp_path, monkeypatch):
     """Verify system_audit.py audits hooks, agents, plugin surface, and ledger repair."""
@@ -431,6 +83,10 @@ def test_ecosystem_audit_cli_and_ledger_repair(tmp_path, monkeypatch):
     ledger = Ledger(db_path=str(db_file))
     now = time.time()
 
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS tokens (token_id TEXT PRIMARY KEY, claimed INTEGER, "
+                     "claimed_by TEXT, may_delegate INTEGER, remaining_depth INTEGER, parent_conv_id TEXT, created_at REAL)")
+
     with ledger._get_connection() as conn:
         conn.execute(
             "INSERT INTO tokens (token_id, claimed, claimed_by, may_delegate, remaining_depth, parent_conv_id, created_at) "
@@ -482,3 +138,22 @@ def test_ecosystem_audit_cli_and_ledger_repair(tmp_path, monkeypatch):
     assert exit_code == 0
     cli_json = json.loads(cli_out.getvalue())
     assert cli_json["valid"] is True
+
+
+def test_audit_accepts_unused_and_events_only_ledgers(tmp_path):
+    db_file = tmp_path / "attention_guard.db"
+    assert system_audit_mod.audit_sqlite_ledger(db_file, repair=True) == (
+        True, [], {"db_path": str(db_file), "exists": False, "events": {"total": 0, "counts_by_type": {}}},
+    )
+    assert not db_file.exists()
+
+    ledger = Ledger(str(db_file))
+    ok, errors, stats = system_audit_mod.audit_sqlite_ledger(db_file, repair=True)
+    assert ok, errors
+    assert stats["events"] == {"total": 0, "counts_by_type": {}, "total_after_repair": 0}
+    assert "tokens" not in stats
+    with ledger._get_connection() as conn:
+        conn.execute("DROP TABLE events")
+    ok, errors, _ = system_audit_mod.audit_sqlite_ledger(db_file)
+    assert not ok
+    assert any("events" in error for error in errors)

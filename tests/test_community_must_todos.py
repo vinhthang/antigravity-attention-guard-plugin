@@ -1,29 +1,12 @@
-#!/usr/bin/env python3
-"""
-Unit and integration tests for Community & Literature Must-To-Do Hardening:
-- REQ-007: Antigravity 2.0 Tool & Argument Schema Parity
-- REQ-008: Mechanical Test-Tampering Guard
-- REQ-009: Subagent Doom-Loop Circuit Breaker
-- REQ-010: Mechanical Destructive Command Guard
-- REQ-011: Dynamic Context Budget Status Gauge & Pre-Compaction Checkpoint
-- REQ-012: Observation Masking / Raw Terminal Dump Guard
-- REQ-013: Turn-Scoped Walkthrough Freshness Verification
-"""
 import importlib.util
-import io
-import json
 import os
 import sys
-import time
-import uuid
-from pathlib import Path
 import pytest
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
-from ledger import Ledger
 from common import validate_no_raw_log_dump
 
 # Dynamically load scripts with hyphens in file names
@@ -37,7 +20,6 @@ def _load_module(name: str, filename: str):
     return None
 
 enforce_mod = _load_module("enforce_delegation", "enforce-delegation.py")
-inject_mod = _load_module("inject_rules", "inject-rules.py")
 
 
 # ============================================================================
@@ -90,11 +72,11 @@ class TestObservationMaskingGuard:
 
 
 # ============================================================================
-# REQ-007, REQ-008, REQ-009, REQ-010: Parallel Worker Integration Tests
+# REQ-007, REQ-008 and REQ-010: Tool Safety Tests
 # ============================================================================
 
 class TestAntigravity2ToolParity:
-    """REQ-007: Antigravity 2.0 tool schema parity (write_file/edit_file with Path, flat invoke_subagent)."""
+    """REQ-007: Antigravity 2.0 tool schema parity (write_file/edit_file with Path)."""
 
     def test_extract_target_file_parity(self):
         extract_fn = getattr(enforce_mod, "extract_target_file", getattr(enforce_mod, "_extract_target_file", None))
@@ -104,19 +86,6 @@ class TestAntigravity2ToolParity:
         assert extract_fn({"target_file": "/abs/snake.py"}) == "/abs/snake.py"
         assert extract_fn({"file_path": "/abs/fp.py"}) == "/abs/fp.py"
         assert extract_fn({"path": "/abs/p.py"}) == "/abs/p.py"
-
-    def test_flat_invoke_subagent_extraction(self):
-        extract_sa = getattr(inject_mod, "extract_subagents", None)
-        assert extract_sa is not None
-        # List format
-        res_list = extract_sa({"Subagents": [{"Prompt": "do work", "Role": "Worker"}]})
-        assert len(res_list) == 1
-        assert res_list[0]["Prompt"] == "do work"
-        # Flat format
-        res_flat = extract_sa({"Prompt": "do work flat", "Role": "Worker", "TypeName": "WorkerAgent"})
-        assert len(res_flat) == 1
-        assert res_flat[0]["Prompt"] == "do work flat"
-
 
 class TestTestTamperingGuard:
     """REQ-008: Mechanical Test-Tampering Guard."""
@@ -150,29 +119,6 @@ class TestTestTamperingGuard:
         assert check_fn is not None
         args_skip = {"Path": "tests/test_feature.py", "Replacement": "def test_foo():\n    pytest.skip('bypassed')"}
         assert check_fn("tests/test_feature.py", args_skip) is None
-
-
-class TestSubagentDoomLoopCircuitBreaker:
-    """REQ-009: Subagent Doom-Loop Circuit Breaker."""
-
-    def test_subagent_doom_loop_detection(self, tmp_path):
-        check_fn = getattr(enforce_mod, "check_subagent_doom_loop", None)
-        assert check_fn is not None
-
-        db_path = str(tmp_path / "doom_loop.db")
-        l = Ledger(db_path=db_path)
-        conv_id = "sub-doom-1"
-        turn_id = "1"
-        cmd_args = {"CommandLine": "pytest tests/failing_test.py"}
-
-        # 1st run -> Allowed
-        assert check_fn(l, conv_id, turn_id, "run_command", cmd_args) is None
-        # 2nd run -> Allowed
-        assert check_fn(l, conv_id, turn_id, "run_command", cmd_args) is None
-        # 3rd identical run without file edit -> Denied
-        reason = check_fn(l, conv_id, turn_id, "run_command", cmd_args)
-        assert reason is not None
-        assert "doom-loop" in reason.lower() or "circuit breaker" in reason.lower()
 
 
 class TestDestructiveCommandGuard:

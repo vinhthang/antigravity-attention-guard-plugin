@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Verified Plugin Deployment Script for Attention Guard.
-Verifies bundle integrity (plugin.json, hooks.json, rules, scripts, skills)
+Verifies bundle integrity (plugin.json, hooks.json, rules, scripts)
 and safely synchronizes to ~/.gemini/config/plugins/attention-guard.
 """
 import argparse
@@ -21,8 +21,8 @@ except ImportError:
 
 CANONICAL_SOURCE = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 INSTALLED_TARGET = os.path.realpath(os.path.expanduser("~/.gemini/config/plugins/attention-guard"))
-BUNDLE_ITEMS = ["plugin.json", "hooks.json", "rules", "scripts", "skills"]
-OPTIONAL_BUNDLE_ITEMS = ["templates", "assets", "LICENSE", "README.md"]
+BUNDLE_ITEMS = ["plugin.json", "hooks.json", "rules", "scripts"]
+OPTIONAL_BUNDLE_ITEMS = ["skills", "templates", "assets", "LICENSE", "README.md"]
 
 
 def _prune_stale_entries(src_subdir: str, dst_subdir: str) -> None:
@@ -64,7 +64,7 @@ def verify_source_bundle(source_dir: str) -> Tuple[bool, List[str]]:
                 missing.append(f"{item} (empty directory)")
 
     if os.path.realpath(source_dir) == CANONICAL_SOURCE:
-        for extra in ["templates", "assets", "LICENSE"]:
+        for extra in ["assets", "LICENSE"]:
             extra_p = os.path.join(source_dir, extra)
             if not os.path.exists(extra_p):
                 missing.append(extra)
@@ -90,12 +90,14 @@ def deploy(source_dir: str = CANONICAL_SOURCE, target_dir: str = INSTALLED_TARGE
     os.makedirs(target_dir, exist_ok=True)
 
     print("Syncing bundle files to target plugin...")
-    target_schemas = os.path.join(target_dir, "schemas")
-    if os.path.exists(target_schemas) and not os.path.exists(os.path.join(source_dir, "schemas")):
-        if os.path.isdir(target_schemas):
-            shutil.rmtree(target_schemas)
+    for sub in ("schemas", "skills", "templates"):
+        target_subdir = os.path.join(target_dir, sub)
+        if os.path.exists(os.path.join(source_dir, sub)) or not os.path.lexists(target_subdir):
+            continue
+        if os.path.islink(target_subdir) or not os.path.isdir(target_subdir):
+            os.remove(target_subdir)
         else:
-            os.remove(target_schemas)
+            shutil.rmtree(target_subdir)
 
     for sub in ("rules", "scripts", "skills", "templates"):
         _prune_stale_entries(os.path.join(source_dir, sub), os.path.join(target_dir, sub))

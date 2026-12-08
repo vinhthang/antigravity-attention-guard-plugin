@@ -1,154 +1,30 @@
-import os
-import sys
 import json
-import io
-import shutil
-import subprocess
 from pathlib import Path
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
-
-import importlib.util
-
-spec_enf = importlib.util.spec_from_file_location(
-    "enforce_delegation", str(SCRIPTS_DIR / "enforce-delegation.py")
-)
-enforce_delegation = importlib.util.module_from_spec(spec_enf)
-spec_enf.loader.exec_module(enforce_delegation)
-
-spec_inj = importlib.util.spec_from_file_location(
-    "inject_rules", str(SCRIPTS_DIR / "inject-rules.py")
-)
-inject_rules = importlib.util.module_from_spec(spec_inj)
-spec_inj.loader.exec_module(inject_rules)
-
-from surface_validator import validate_plugin_surface, DEFAULT_SURFACE
-
-
-def run_enforce(payload):
-    stdin = io.StringIO(json.dumps(payload))
-    stdout = io.StringIO()
-    enforce_delegation.main(stdin=stdin, stdout=stdout)
-    return json.loads(stdout.getvalue().strip())
-
-
-def test_req_033_json_gate_in_enforce_delegation(tmp_path, monkeypatch):
-    """Lean v2: send_message allows Markdown/JSON without shell verify_cmd, blocking only subagent raw log dumps."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("AGY_APP_DATA_DIR", str(tmp_path))
-
-    p_transcript = tmp_path / "transcript.jsonl"
-    p_transcript.write_text(
-        json.dumps({"source": "USER", "type": "USER_INPUT", "step_index": 1, "content": "hi"}) + "\n",
-        encoding="utf-8",
-    )
-
-    res1 = run_enforce({
-        "conversationId": "parent-1",
-        "transcriptPath": str(p_transcript),
-        "toolCall": {
-            "name": "send_message",
-            "args": {
-                "Recipient": "worker-1",
-                "Message": "Here is plain text summary"
-            }
-        }
-    })
-    assert res1["decision"] == "allow"
-
-    res2 = run_enforce({
-        "conversationId": "parent-1",
-        "transcriptPath": str(p_transcript),
-        "toolCall": {
-            "name": "send_message",
-            "args": {
-                "Recipient": "worker-1",
-                "Message": json.dumps({"task": "run", "verify_cmd": "touch should_not_exist"})
-            }
-        }
-    })
-    assert res2["decision"] == "allow"
-    assert not (tmp_path / "should_not_exist").exists()
-
-
-def test_req_034_templates_resolution_in_inject_rules(tmp_path, monkeypatch):
-    """REQ-034: templates/ directory hosts subagent templates, with fallback to rules/."""
-    monkeypatch.setenv("AGY_APP_DATA_DIR", str(tmp_path))
-    assert (REPO_ROOT / "templates" / "EXECUTOR.md").is_file(), "templates/EXECUTOR.md must exist"
-    assert (REPO_ROOT / "templates" / "COORDINATOR.md").is_file(), "templates/COORDINATOR.md must exist"
-    # rules/ must NOT contain EXECUTOR.md or COORDINATOR.md
-    assert not (REPO_ROOT / "rules" / "EXECUTOR.md").exists(), "rules/EXECUTOR.md must be moved to templates/"
-    assert not (REPO_ROOT / "rules" / "COORDINATOR.md").exists(), "rules/COORDINATOR.md must be moved to templates/"
-
-    # Test executing inject_rules.main with templates/ resolution
-    payload = {
-        "conversationId": "parent-1",
-        "stepIdx": 1,
-        "toolCall": {
-            "name": "invoke_subagent",
-            "args": {
-                "TypeName": "self",
-                "Role": "Test Executor",
-                "Prompt": "Execute task"
-            }
-        }
-    }
-    stdin = io.StringIO(json.dumps(payload))
-    stdout = io.StringIO()
-    inject_rules.main(stdin=stdin, stdout=stdout)
-    out = json.loads(stdout.getvalue().strip())
-    assert out["decision"] == "allow"
-    injected_prompt = out["overwrite"]["Prompt"]
-    assert "[ANTIGRAVITY_TOKEN:" in injected_prompt
-    assert "Governs Executor subagents" in injected_prompt
-
-    # Test default sys.stdin/sys.stdout when None passed
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-    fake_stdout = io.StringIO()
-    monkeypatch.setattr(sys, "stdout", fake_stdout)
-    inject_rules.main()
-    out_def = json.loads(fake_stdout.getvalue().strip())
-    assert out_def["decision"] == "allow"
-
-    # Test CLI invocation (__name__ == '__main__')
-    res_cli = subprocess.run(
-        [sys.executable, str(SCRIPTS_DIR / "inject-rules.py")],
-        input=json.dumps(payload),
-        capture_output=True,
-        text=True,
-        env={**os.environ, "AGY_APP_DATA_DIR": str(tmp_path)}
-    )
-    assert res_cli.returncode == 0
-    out_cli = json.loads(res_cli.stdout.strip())
-    assert out_cli["decision"] == "allow"
 
 
 def test_req_034_consolidated_agents_md_budget_and_cleanliness():
-    """REQ-046: rules/AGENTS.md is consolidated, <= 4000 chars, no /Users/thanghoang paths, and has skill triggers."""
+    """REQ-046: rules/AGENTS.md is consolidated, <= 2200 chars, no /Users/thanghoang paths, and has skill triggers."""
     agents_file = REPO_ROOT / "rules" / "AGENTS.md"
     assert agents_file.is_file()
     content = agents_file.read_text(encoding="utf-8")
 
-    assert len(content) <= 4000, f"rules/AGENTS.md must be <= 4000 chars, got {len(content)}"
+    assert len(content) <= 2200, f"rules/AGENTS.md must be <= 2200 chars, got {len(content)}"
     assert "/Users/thanghoang" not in content, "rules/AGENTS.md must not contain hardcoded user home paths"
     assert "diagnostics.py" in content
     assert "--metrics --json" in content
     assert "Zero Silent False-Cleans" in content
     assert "consult skill `attention-metrics`" not in content
-    assert "consult skill `git-worktree-sandbox`" in content
+    assert "git-worktree-sandbox" not in content
+    assert "rtk python3" not in content
     assert "agent-delegation" in content
     assert "no-error-suppression" in content
 
 
-def test_req_035_git_worktree_sandbox_bundled_and_portable():
-    """REQ-035: git-worktree-sandbox bundled with portable skill discovery."""
-    skill_dir = REPO_ROOT / "skills" / "git-worktree-sandbox"
-    assert (skill_dir / "SKILL.md").is_file()
-    assert (skill_dir / "scripts" / "worktree_manager.py").is_file()
+def test_retired_bundle_surfaces_absent_and_paths_portable():
+    for retired in ("skills", "templates", "scripts/inject-rules.py", "scripts/context_boundary.py"):
+        assert not (REPO_ROOT / retired).exists(), retired
 
     # Zero /Users/thanghoang across all rules, templates, skills, scripts, hooks.json
     for check_dir in ["rules", "templates", "skills", "scripts"]:
@@ -171,7 +47,7 @@ def test_req_036_marketplace_manifest_and_assets():
 
     assert meta["name"] == "attention-guard"
     assert meta["displayName"] == "Attention Guard"
-    assert meta["version"] == "2.0.0"
+    assert meta["version"] == "3.0.0"
     assert "description" in meta and len(meta["description"]) > 20
     assert meta["logo"] == "assets/logo.svg"
     assert isinstance(meta.get("author"), dict) and meta["author"]["name"] == "Sam Hoang"
@@ -190,29 +66,3 @@ def test_req_036_marketplace_manifest_and_assets():
     # Clean repo root: no stray scratch files
     for stray in ["task.md", "REVERIFICATION_REPORT.md", "review.json", ".coverage"]:
         assert not (REPO_ROOT / stray).exists(), f"Stray file {stray} must not exist in repository root"
-
-
-def test_req_037_global_config_cleanup():
-    """REQ-037: Local ~/.gemini/config/ has duplicate hooks, rules, and deprecated ast-gate removed."""
-    home_config = Path.home() / ".gemini" / "config"
-    hooks_file = home_config / "hooks.json"
-    if hooks_file.is_file():
-        hooks_data = json.loads(hooks_file.read_text(encoding="utf-8"))
-        assert "json-gate" not in str(hooks_data)
-        assert "ast-gate" not in str(hooks_data)
-
-    scripts_dir = home_config / "scripts"
-    assert not (scripts_dir / "ast-gate.py").exists(), "ast-gate.py must be removed"
-    assert not (REPO_ROOT / "scripts" / "json-gate.py").exists()
-    assert not (REPO_ROOT / "scripts" / "spec-gate.py").exists()
-
-    rules_dir = home_config / "rules"
-    assert not (rules_dir / "no-error-suppression.md").exists(), "global duplicate no-error-suppression.md must be removed"
-    assert not (rules_dir / "reasoning-quality.md").exists(), "global duplicate reasoning-quality.md must be removed"
-
-    assert not (home_config / "skills" / "git-worktree-sandbox").exists(), "global duplicate git-worktree-sandbox skill must be removed"
-
-    ast_grep_skill = home_config / "skills" / "ast-grep-toolkit" / "SKILL.md"
-    if ast_grep_skill.is_file():
-        content = ast_grep_skill.read_text(encoding="utf-8")
-        assert "ast-gate.py" not in content

@@ -8,6 +8,7 @@ and SQLite ledger database health across the Antigravity plugin ecosystem.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
 import re
@@ -229,73 +230,43 @@ def audit_agents_dir(plugin_dir: Path) -> Tuple[bool, List[str]]:
 
 
 def audit_sqlite_ledger(db_path: Path, repair: bool = False) -> Tuple[bool, List[str], Dict[str, Any]]:
-    """Audit attention_guard.db ledger table counts (tokens + events) and optionally prune stale rows."""
+    """Audit denial events and optionally prune stale rows from the ledger."""
     p = Path(db_path).resolve()
-    errors: List[str] = []
     stats: Dict[str, Any] = {
         "db_path": str(p),
         "exists": p.is_file(),
+        "events": {"total": 0, "counts_by_type": {}},
     }
-
-    if not p.is_file():
-        errors.append(f"SQLite ledger database not found: {p}")
-        return False, errors, stats
+    if not stats["exists"]:
+        return True, [], stats
 
     try:
-        conn = sqlite3.connect(str(p), timeout=5.0)
-        conn.row_factory = sqlite3.Row
+        with closing(sqlite3.connect(str(p), timeout=5.0)) as conn:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            stats["tables"] = tables
+            if "events" not in tables:
+                return False, ["Table 'events' missing from SQLite ledger"], stats
 
-        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-        stats["tables"] = tables
-
-        if "tokens" in tables:
-            total_tokens = conn.execute("SELECT count(*) FROM tokens").fetchone()[0]
-            claimed_tokens = conn.execute("SELECT count(*) FROM tokens WHERE claimed = 1").fetchone()[0]
-        else:
-            errors.append("Table 'tokens' missing from SQLite ledger")
-            total_tokens = 0
-            claimed_tokens = 0
-
-        stats["tokens"] = {
-            "total": total_tokens,
-            "claimed": claimed_tokens,
-            "unclaimed": max(0, total_tokens - claimed_tokens),
-        }
-
-        if "events" in tables:
-            total_events = conn.execute("SELECT count(*) FROM events").fetchone()[0]
-            event_counts = dict(conn.execute("SELECT type, count(*) FROM events GROUP BY type").fetchall())
-        else:
-            errors.append("Table 'events' missing from SQLite ledger")
-            total_events = 0
-            event_counts = {}
-
-        stats["events"] = {
-            "total": total_events,
-            "counts_by_type": event_counts,
-        }
-
-        if repair:
-            from ledger import Ledger
-            ledger = Ledger(str(p))
-            prune_stats = ledger.prune()
-            conn.commit()
-            conn.execute("VACUUM")
-            stats["repair"] = {
-                "prune": prune_stats,
-                **prune_stats,
-            }
+            counts = dict(conn.execute("SELECT type, count(*) FROM events GROUP BY type"))
+            stats["events"] = {"total": sum(counts.values()), "counts_by_type": counts}
             if "tokens" in tables:
-                stats["tokens"]["total_after_repair"] = conn.execute("SELECT count(*) FROM tokens").fetchone()[0]
-            if "events" in tables:
+                total = conn.execute("SELECT count(*) FROM tokens").fetchone()[0]
+                claimed = conn.execute("SELECT count(*) FROM tokens WHERE claimed = 1").fetchone()[0]
+                stats["tokens"] = {"total": total, "claimed": claimed, "unclaimed": total - claimed}
+
+            if repair:
+                from ledger import Ledger
+
+                prune_stats = Ledger(str(p)).prune()
+                conn.execute("VACUUM")
+                stats["repair"] = {"prune": prune_stats, **prune_stats}
                 stats["events"]["total_after_repair"] = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+                if "tokens" in tables:
+                    stats["tokens"]["total_after_repair"] = conn.execute("SELECT count(*) FROM tokens").fetchone()[0]
+    except (OSError, sqlite3.Error) as exc:
+        return False, [f"SQLite ledger audit exception: {exc}"], stats
 
-        conn.close()
-    except Exception as exc:
-        errors.append(f"SQLite ledger audit exception: {exc}")
-        return False, errors, stats
-
-    return len(errors) == 0, errors, stats
+    return True, [], stats
 
 
 def audit_ecosystem(
@@ -416,7 +387,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--repair-db",
         action="store_true",
-        help="Mark stale ACTIVE work items as TERMINATED and delete old TIMED_OUT rows",
+        help="Prune expired ledger rows and compact the database",
     )
     parser.add_argument(
         "--json",
@@ -450,9 +421,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"  [{status}] {pname} ({pdata.get('path', '')})")
 
         print(f"\n--- SQLite Ledger ({report['ledger'].get('db_path', '')}) ---")
-        tok_stats = report["ledger"].get("tokens", {})
         ev_stats = report["ledger"].get("events", {})
-        print(f"  Tokens: {tok_stats.get('total', 0)} (claimed: {tok_stats.get('claimed', 0)})")
+        if tok_stats := report["ledger"].get("tokens"):
+            print(f"  Legacy tokens: {tok_stats['total']} (claimed: {tok_stats['claimed']})")
         print(f"  Events: {ev_stats.get('total', 0)} ({ev_stats.get('counts_by_type', {})})")
         if "repair" in report["ledger"]:
             print(f"  Repairs Executed: {report['ledger']['repair']}")
