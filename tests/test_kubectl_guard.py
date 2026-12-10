@@ -248,3 +248,88 @@ def test_split_shell_segments_quotes_and_exec_nested_shell(tmp_path, monkeypatch
     monkeypatch.setenv("AGY_KUBECTL_GUARD_CONFIG", str(policy))
     assert kubectl_guard.check_kubectl_mutation('kubectl exec -n qa2 pod-1 -- sh -c "chmod 755 /app/run.sh"') is not None
     assert kubectl_guard.check_kubectl_mutation("kubectl exec -n qa2 pod-1 -- sh -c") is None
+
+
+def test_shell_array_and_variable_expansion_readonly_and_lab_allowed(tmp_path, monkeypatch):
+    policy = _write_policy(tmp_path)
+    lab_cfg = _write_kubeconfig(tmp_path / "lab.yaml", "lab-bec1")
+    corp_cfg = _write_kubeconfig(tmp_path / "corp.yaml", "qa2")
+    monkeypatch.setenv("AGY_KUBECTL_GUARD_CONFIG", str(policy))
+    monkeypatch.setenv("KUBECONFIG", str(corp_cfg))
+
+    # Live regression: KARGS=(--context lab-bec1 ...) && kubectl "${KARGS[@]}" logs ... && kubectl "${KARGS[@]}" describe ...
+    live_cmd = (
+        "KARGS=(--context lab-bec1 -n vedge) && "
+        'kubectl "${KARGS[@]}" logs deploy/api --tail=50 && '
+        'kubectl "${KARGS[@]}" describe pod api-0'
+    )
+    assert kubectl_guard.check_kubectl_mutation(live_cmd) is None
+
+    # Multiline array declaration + append (+=) + mutating op allowed on lab-bec1
+    multiline_lab_cmd = (
+        "KARGS=(\n"
+        "  --context lab-bec1\n"
+        "  -n vedge\n"
+        ")\n"
+        "KARGS+=(--grace-period=0)\n"
+        'kubectl "${KARGS[@]}" delete pod api-0'
+    )
+    assert kubectl_guard.check_kubectl_mutation(multiline_lab_cmd) is None
+
+    # Corporate read-only via array expansion
+    corp_readonly_cmd = (
+        "KARGS=(--context qa2 -n prod) && "
+        'kubectl "${KARGS[@]}" logs deploy/api --tail=20'
+    )
+    assert kubectl_guard.check_kubectl_mutation(corp_readonly_cmd) is None
+
+    # Scalar variable expansion ($CTX and ${CTX}) + export KUBECONFIG
+    scalar_lab_cmd = (
+        "CTX=lab-bec1\n"
+        'kubectl --context "$CTX" rollout restart deploy/api\n'
+        'kubectl --context "${CTX}" get pods'
+    )
+    assert kubectl_guard.check_kubectl_mutation(scalar_lab_cmd) is None
+
+    export_kc_cmd = (
+        f"export KUBECONFIG={lab_cfg}\n"
+        "kubectl delete pod api-0 -n vedge"
+    )
+    assert kubectl_guard.check_kubectl_mutation(export_kc_cmd) is None
+
+
+def test_shell_array_and_variable_expansion_mutating_corporate_blocked(tmp_path, monkeypatch):
+    policy = _write_policy(tmp_path)
+    lab_cfg = _write_kubeconfig(tmp_path / "lab.yaml", "lab-bec1")
+    corp_cfg = _write_kubeconfig(tmp_path / "corp.yaml", "qa2")
+    monkeypatch.setenv("AGY_KUBECTL_GUARD_CONFIG", str(policy))
+    monkeypatch.setenv("KUBECONFIG", str(lab_cfg))
+
+    # Corporate mutating via array context + verb
+    corp_mut_cmd = (
+        "KARGS=(--context qa2 -n prod) && "
+        'kubectl "${KARGS[@]}" delete pod api-0'
+    )
+    assert kubectl_guard.check_kubectl_mutation(corp_mut_cmd) is not None
+
+    # Subcommand packed inside array
+    packed_cmd = (
+        "KARGS=(--context qa2 delete pod) && "
+        'kubectl "${KARGS[@]}" api-0'
+    )
+    assert kubectl_guard.check_kubectl_mutation(packed_cmd) is not None
+
+    # Undefined array fails closed on corporate target (default or explicit)
+    assert (
+        kubectl_guard.check_kubectl_mutation(
+            'kubectl --context qa2 "${UNKNOWN_ARGS[@]}" logs api-0'
+        )
+        is not None
+    )
+
+    # export KUBECONFIG pointing to corporate cluster blocks mutating op
+    export_corp_cmd = (
+        f"export KUBECONFIG={corp_cfg} && "
+        "kubectl rollout restart deploy/api -n prod"
+    )
+    assert kubectl_guard.check_kubectl_mutation(export_corp_cmd) is not None

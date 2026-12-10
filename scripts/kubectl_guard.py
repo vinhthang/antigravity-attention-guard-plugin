@@ -99,15 +99,55 @@ _PULSARCTL_MUTATING_SUBCMDS = frozenset({
     "upload", "truncate", "expire-messages", "skip",
 })
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=(.*)$")
+_ARRAY_ASSIGN_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=$")
+_ARRAY_ASSIGN_RE = re.compile(
+    r"^(?:(?:declare|local|typeset|readonly)\s+(?:-[a-zA-Z]+\s+)*)?([A-Za-z_][A-Za-z0-9_]*)(\+?=)\((.*)\)$",
+    re.DOTALL,
+)
+_ARRAY_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\[[@*]\]\}$")
+_VAR_SUB_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_DECL_BINS = frozenset({"export", "local", "declare", "typeset", "readonly"})
+
+
+def _expand_scalar_text(text: str, scalars: dict[str, str]) -> str:
+    """Expand $VAR and ${VAR} references present in scalars."""
+    def _repl(match: re.Match) -> str:
+        name = match.group(1) or match.group(2)
+        if name in scalars:
+            return scalars[name]
+        return match.group(0)
+
+    return _VAR_SUB_RE.sub(_repl, text)
+
+
+def _expand_shell_tokens(
+    tokens: list[str],
+    arrays: dict[str, list[str]],
+    scalars: dict[str, str],
+) -> list[str]:
+    """Expand tracked shell arrays (${ARR[@]}/${ARR[*]}) and scalar variables ($VAR/${VAR})."""
+    expanded: list[str] = []
+    for tok in tokens:
+        m_arr = _ARRAY_REF_RE.match(tok)
+        if m_arr:
+            name = m_arr.group(1)
+            if name in arrays:
+                expanded.extend(arrays[name])
+            else:
+                expanded.append(tok)
+            continue
+        expanded.append(_expand_scalar_text(tok, scalars))
+    return expanded
 
 
 def _split_shell_segments(cmd_str: str) -> list[str]:
-    """Split a shell command on unquoted ';', '&', '|', and newline."""
+    """Split a shell command on unquoted ';', '&', '|', and newline outside array literals."""
     segments: list[str] = []
     buf: list[str] = []
     quote: Optional[str] = None
     escaped = False
     last_redirect = -2
+    paren_depth = 0
     n = len(cmd_str)
     i = 0
     while i < n:
@@ -123,6 +163,15 @@ def _split_shell_segments(cmd_str: str) -> list[str]:
                 quote = ch
             elif quote == ch:
                 quote = None
+            buf.append(ch)
+        elif quote is None and paren_depth == 0 and ch == "(" and _ARRAY_ASSIGN_PREFIX_RE.search("".join(buf)):
+            paren_depth = 1
+            buf.append(ch)
+        elif quote is None and paren_depth > 0:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
             buf.append(ch)
         elif quote is None and ch == "&" and (
             i == last_redirect + 1
@@ -340,26 +389,63 @@ def check_kubectl_mutation(cmd_str: str) -> Optional[str]:
     if policy is None:
         return None
 
+    arrays: dict[str, list[str]] = {}
+    scalars: dict[str, str] = {}
+
     clean_cmd = re.sub(r"\\\r?\n", " ", cmd_str)
     for seg in _split_shell_segments(clean_cmd):
         seg = _strip_host_redirects(seg)
+        seg_stripped = seg.strip()
+        m_arr = _ARRAY_ASSIGN_RE.match(seg_stripped)
+        if m_arr:
+            arr_name, arr_op, arr_body = m_arr.groups()
+            try:
+                elems = shlex.split(arr_body)
+            except Exception:
+                elems = arr_body.split()
+            elems = [_expand_scalar_text(el, scalars) for el in elems]
+            if arr_op == "+=":
+                arrays.setdefault(arr_name, []).extend(elems)
+            else:
+                arrays[arr_name] = elems
+            continue
+
         try:
             tokens = shlex.split(seg)
         except Exception:
             tokens = seg.split()
 
-        inline_kubeconfig = None
+        if tokens and tokens[0] in _DECL_BINS:
+            for tok in tokens[1:]:
+                if tok.startswith("-"):
+                    continue
+                m_env = _ENV_ASSIGN_RE.match(tok)
+                if m_env:
+                    var_name = tok.split("=", 1)[0]
+                    scalars[var_name] = _expand_scalar_text(m_env.group(1), scalars)
+            continue
+
+        inline_kubeconfig = scalars.get("KUBECONFIG")
+        pending_scalars: dict[str, str] = {}
         while tokens:
             m_env = _ENV_ASSIGN_RE.match(tokens[0])
             if m_env:
-                if tokens[0].startswith("KUBECONFIG="):
-                    inline_kubeconfig = m_env.group(1)
+                var_name = tokens[0].split("=", 1)[0]
+                var_val = _expand_scalar_text(m_env.group(1), scalars)
+                pending_scalars[var_name] = var_val
+                if var_name == "KUBECONFIG":
+                    inline_kubeconfig = var_val
                 tokens.pop(0)
             elif os.path.basename(tokens[0]) in _WRAPPER_BINS:
                 tokens.pop(0)
             else:
                 break
 
+        if not tokens:
+            scalars.update(pending_scalars)
+            continue
+
+        tokens = _expand_shell_tokens(tokens, arrays, scalars)
         if not tokens or os.path.basename(tokens[0]) != "kubectl":
             continue
 

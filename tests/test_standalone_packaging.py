@@ -5,12 +5,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_req_034_consolidated_agents_md_budget_and_cleanliness():
-    """REQ-046: rules/AGENTS.md is consolidated, <= 2200 chars, no /Users/thanghoang paths, and has skill triggers."""
+    """REQ-046: rules/AGENTS.md is consolidated, <= 1200 chars, no /Users/thanghoang paths, no stale flash refs."""
     agents_file = REPO_ROOT / "rules" / "AGENTS.md"
     assert agents_file.is_file()
     content = agents_file.read_text(encoding="utf-8")
 
-    assert len(content) <= 2200, f"rules/AGENTS.md must be <= 2200 chars, got {len(content)}"
+    assert len(content) <= 1200, f"rules/AGENTS.md must be <= 1200 chars, got {len(content)}"
+    assert "flash" not in content.lower(), "rules/AGENTS.md must not reference retired flash models"
     assert "/Users/thanghoang" not in content, "rules/AGENTS.md must not contain hardcoded user home paths"
     assert "diagnostics.py" in content
     assert "--metrics --json" in content
@@ -47,7 +48,7 @@ def test_req_036_marketplace_manifest_and_assets():
 
     assert meta["name"] == "attention-guard"
     assert meta["displayName"] == "Attention Guard"
-    assert meta["version"] == "3.0.0"
+    assert meta["version"] == "3.0.1"
     assert "description" in meta and len(meta["description"]) > 20
     assert meta["logo"] == "assets/logo.svg"
     assert isinstance(meta.get("author"), dict) and meta["author"]["name"] == "Sam Hoang"

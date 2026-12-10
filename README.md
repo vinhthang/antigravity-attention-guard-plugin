@@ -1,6 +1,6 @@
-# Attention Guard v3.0.0
+# Attention Guard v3.0.1
 
-Attention Guard is a stateless safety plugin for Google Antigravity. A single `PreToolUse` hook runs [enforce-delegation.py](scripts/enforce-delegation.py) for native file and command tools, [agy-fast](#agy-fast-mcp) calls, and the `call_mcp_tool` wrapper.
+Attention Guard is a stateless safety plugin for Google Antigravity. A `PreToolUse` hook runs [enforce-delegation.py](scripts/enforce-delegation.py) for native file and command tools, [agy-fast](#agy-fast-mcp) calls, and the `call_mcp_tool` wrapper, and a `Stop` hook runs [grill_plan_stop_guard.py](scripts/grill_plan_stop_guard.py) to enforce `/grill-me` and `/plan` completion invariants.
 
 ## Safety checks
 
@@ -18,6 +18,7 @@ Allowed tool calls leave SQLite and conversation transcripts untouched. On a den
 
 | Script | Purpose |
 | --- | --- |
+| [grill_plan_stop_guard.py](scripts/grill_plan_stop_guard.py) | `Stop` hook enforcing unresolved `/grill-me` and `/plan` completion checks. |
 | [diagnostics.py](scripts/diagnostics.py) | Show denial totals by tool or a denial count for one conversation. |
 | [weekly_skill_rule_audit.py](scripts/weekly_skill_rule_audit.py) | Check rule budgets and skill links, summarize CLI errors and denials, and report script-backed skills that were read without recorded execution. Use `--extra-skills-dir` to include another skill directory. |
 | [system_audit.py](scripts/system_audit.py) | Audit installed hooks, agents, plugin surfaces, and the local denial database. Use `--repair-db` to prune and compact an existing database. |

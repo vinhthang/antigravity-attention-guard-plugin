@@ -11,6 +11,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/bin/env python3 ./scripts/grill_plan_stop_guard.py",
+        "timeout": 5
+      }
     ]
   }
 }
