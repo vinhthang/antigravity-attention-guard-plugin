@@ -49,9 +49,30 @@ def _strip_frontmatter(text: str) -> tuple[bool, str]:
     return True, text[match.end() :]
 
 
-def _audit_rules(config_root: Path, always_on_budget: int) -> tuple[dict[str, Any], list[str]]:
+def _load_plugin_states(config_root: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    cfg_file = config_root / "config.json"
+    if not cfg_file.is_file():
+        return {}, []
+    try:
+        data = json.loads(cfg_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, [f"Config {cfg_file}: unreadable config.json: {exc}"]
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(plugins, dict):
+        return {}, []
+    return {k: v for k, v in plugins.items() if isinstance(v, dict)}, []
+
+
+def _audit_rules(
+    config_root: Path,
+    always_on_budget: int,
+    plugin_states: Optional[dict[str, dict[str, Any]]] = None,
+) -> tuple[dict[str, Any], list[str]]:
     errors: list[str] = []
     rule_files: list[Path] = []
+    if plugin_states is None:
+        plugin_states, cfg_errs = _load_plugin_states(config_root)
+        errors.extend(cfg_errs)
 
     global_rules_dir = config_root / "rules"
     if global_rules_dir.is_dir():
@@ -60,6 +81,8 @@ def _audit_rules(config_root: Path, always_on_budget: int) -> tuple[dict[str, An
     plugins_dir = config_root / "plugins"
     if plugins_dir.is_dir():
         for pdir in sorted(plugins_dir.iterdir()):
+            if plugin_states.get(pdir.name, {}).get("enabled") is False:
+                continue
             if (pdir / "rules").is_dir():
                 rule_files.extend(sorted((pdir / "rules").glob("*.md")))
 
@@ -153,11 +176,16 @@ def _check_skill_links(skill_file: Path, config_root: Path, *, warnings_out=None
 
 
 def _audit_skills_and_plugins(
-    config_root: Path, extra_skills_dirs: Optional[list[Path]] = None
+    config_root: Path,
+    extra_skills_dirs: Optional[list[Path]] = None,
+    plugin_states: Optional[dict[str, dict[str, Any]]] = None,
 ) -> tuple[dict[str, Any], list[str], dict[str, Path], list[str]]:
     errors: list[str] = []
     known_skills: dict[str, Path] = {}
     warnings: list[str] = []
+    if plugin_states is None:
+        plugin_states, cfg_errs = _load_plugin_states(config_root)
+        errors.extend(cfg_errs)
 
     global_skills = config_root / "skills"
     if global_skills.is_dir():
@@ -171,6 +199,10 @@ def _audit_skills_and_plugins(
         for pdir in sorted(plugins_dir.iterdir()):
             if not pdir.is_dir():
                 continue
+            pstate = plugin_states.get(pdir.name, {})
+            if pstate.get("enabled") is False:
+                continue
+            is_marketplace = bool(pstate.get("installedFrom"))
             skill_roots: list[Path] = [pdir / "skills"]
             manifest_file = pdir / "plugin.json"
             if manifest_file.is_file():
@@ -186,7 +218,11 @@ def _audit_skills_and_plugins(
                 if sroot.is_dir():
                     for sf in sorted(sroot.glob("*/SKILL.md")):
                         known_skills[sf.parent.name] = sf
-                        errors.extend(_check_skill_links(sf, config_root))
+                        errors.extend(
+                            _check_skill_links(
+                                sf, config_root, warnings_out=warnings if is_marketplace else None
+                            )
+                        )
             if manifest_file.is_file():
                 plugin_count += 1
                 ok, p_errs, _ = validate_plugin_surface(pdir)
@@ -442,10 +478,13 @@ def run_weekly_audit(
     app_data = Path(os.environ.get("AGY_APP_DATA_DIR") or "~/.gemini/antigravity").expanduser()
     db = (db_path or (app_data / "attention_guard.db")).resolve()
 
-    rules_info, rule_errors = _audit_rules(cfg, always_on_budget=always_on_budget)
+    plugin_states, cfg_errors = _load_plugin_states(cfg)
+    rules_info, rule_errors = _audit_rules(cfg, always_on_budget=always_on_budget, plugin_states=plugin_states)
     if extra_skills_dirs is None:
         extra_skills_dirs = [Path("~/.agents/skills").expanduser().resolve()] if config_root is None else []
-    skills_info, skill_errors, known_skills, skill_warnings = _audit_skills_and_plugins(cfg, extra_skills_dirs)
+    skills_info, skill_errors, known_skills, skill_warnings = _audit_skills_and_plugins(
+        cfg, extra_skills_dirs, plugin_states=plugin_states
+    )
     script_backed_skills = _script_backed_skills(known_skills)
     usage, repeated_cli_errors, transcripts_scanned, script_execs = _scan_transcripts(
         brain, known_skills, days, min_repeat, script_backed_skills,
@@ -453,7 +492,7 @@ def run_weekly_audit(
     unused_skills = sorted(name for name in known_skills if usage.get(name, 0) == 0)
     denials = _query_denials(db, days)
 
-    all_errors = rule_errors + skill_errors
+    all_errors = cfg_errors + rule_errors + skill_errors
     return {
         "valid": len(all_errors) == 0,
         "errors": all_errors,

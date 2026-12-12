@@ -539,3 +539,65 @@ def test_script_backed_skill_execution_tracking(tmp_path):
     assert report["skills"]["script_backed_skills"] == ["read-only", "unread", "used"]
     assert report["skills"]["script_skill_executions"] == {"used": 3}
     assert report["skills"]["read_without_execution_skills"] == ["read-only"]
+
+
+def test_disabled_plugins_excluded_and_marketplace_plugin_size_warns(tmp_path):
+    cfg, brain = tmp_path / "config", tmp_path / "brain"
+    _write_minimal_config(cfg)
+    brain.mkdir()
+
+    # Disabled plugin with heavy always_on rule and skill -> must be excluded from rules & skills
+    disabled = cfg / "plugins" / "disabled-plugin"
+    (disabled / "rules").mkdir(parents=True)
+    (disabled / "rules" / "AGENTS.md").write_text("# Disabled\n" + "z" * 5000, encoding="utf-8")
+    _write_skill(disabled / "skills", "disabled-skill", "x" * 25000)
+    (disabled / "plugin.json").write_text(json.dumps({"name": "disabled-plugin", "description": "Off"}), encoding="utf-8")
+
+    # Marketplace-installed plugin with oversized SKILL.md -> warning only, audit remains valid
+    market = cfg / "plugins" / "market-docs"
+    _write_skill(market / "skills", "market-docs", "m" * 25000)
+    (market / "plugin.json").write_text(json.dumps({"name": "market-docs", "description": "Official"}), encoding="utf-8")
+
+    # Local plugin (not marketplace) with normal skill -> valid
+    local = cfg / "plugins" / "local-plugin"
+    _write_skill(local / "skills", "local-skill", "Short body.")
+    (local / "plugin.json").write_text(json.dumps({"name": "local-plugin", "description": "Local"}), encoding="utf-8")
+
+    (cfg / "config.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "disabled-plugin": {"enabled": False},
+                    "market-docs": {
+                        "installedFrom": {
+                            "id": "antigravity-plugins-official/plugin/market-docs",
+                            "marketplace": "antigravity-plugins-official",
+                            "version": "0.0.1",
+                        }
+                    },
+                    "local-plugin": {"enabled": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert report["valid"] is True
+    assert report["errors"] == []
+    assert report["rules"]["always_on_count"] == 1
+    assert report["rules"]["always_on_injected_chars"] == len("# RTK")
+    assert report["skills"]["plugins_audited"] == 2
+    assert report["skills"]["total_skills"] == 2
+    assert "disabled-skill" not in report["skills"]["unused_skills"]
+    assert len(report["warnings"]) == 1
+    assert "market-docs" in report["warnings"][0] and "24000" in report["warnings"][0]
+
+    # Local (non-marketplace) oversized plugin skill must still be a hard error
+    (local / "skills" / "local-skill" / "SKILL.md").write_text(
+        "---\nname: local-skill\ndescription: Local oversized\n---\n\n" + "l" * 25000 + "\n",
+        encoding="utf-8",
+    )
+    report_local_err = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert report_local_err["valid"] is False
+    assert any("local-skill" in err and "24000" in err for err in report_local_err["errors"])
