@@ -601,3 +601,95 @@ def test_disabled_plugins_excluded_and_marketplace_plugin_size_warns(tmp_path):
     report_local_err = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
     assert report_local_err["valid"] is False
     assert any("local-skill" in err and "24000" in err for err in report_local_err["errors"])
+
+
+def test_extra_skills_dirs_override_global_skill_precedence(tmp_path):
+    cfg, brain = tmp_path / "config", tmp_path / "brain"
+    _write_minimal_config(cfg)
+    brain.mkdir()
+    _write_skill(cfg / "skills", "dup-skill", "Short global body.")
+
+    ws_skills = tmp_path / "workspace" / ".agents" / "skills"
+    _write_skill(ws_skills, "dup-skill", "w" * 25000)
+
+    report = run_weekly_audit(
+        config_root=cfg,
+        brain_root=brain,
+        db_path=tmp_path / "missing.db",
+        extra_skills_dirs=[ws_skills],
+    )
+    assert report["valid"] is False
+    assert any("dup-skill" in err and "24000" in err for err in report["errors"])
+
+
+def test_per_model_skill_usage_and_cli_error_attribution(tmp_path):
+    cfg, brain = tmp_path / "config", tmp_path / "brain"
+    _write_minimal_config(cfg)
+    alpha = _write_skill(cfg / "skills", "alpha-tool", "Alpha body.")
+
+    t_dir = brain / "conv-models" / ".system_generated" / "logs"
+    t_dir.mkdir(parents=True)
+    steps = [
+        {"type": "USER_INPUT", "content": "Run alpha"},
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "gemini-4-carbon-high",
+            "tool_calls": [{"name": "read_file", "args": {"Path": str(alpha)}}],
+        },
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "gemini-4-carbon-high",
+            "tool_calls": [{"name": "read_file", "args": {"Path": str(alpha)}}],
+        },
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 2,
+            "model": "gemini-4-carbon-high",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 mutation_guard.py"}}],
+        },
+        {"type": "GENERIC", "content": "python3: can't open file 'mutation_guard.py': [Errno 2] No such file or directory"},
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 3,
+            "model": "gemini-4-carbon-high",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": "python3 mutation_guard.py"}}],
+        },
+        {"type": "GENERIC", "content": "python3: can't open file 'mutation_guard.py': [Errno 2] No such file or directory"},
+    ]
+    (t_dir / "transcript.jsonl").write_text(
+        "".join(json.dumps(s) + "\n" for s in steps),
+        encoding="utf-8",
+    )
+    (t_dir / "transcript_full.jsonl").write_text(
+        "".join(json.dumps(s) + "\n" for s in steps),
+        encoding="utf-8",
+    )
+
+    report = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    carbon = report["by_model"]["gemini-4-carbon-high"]
+    assert carbon["steps"] == 3
+    assert carbon["skill_usage"]["alpha-tool"] == 1
+    assert any("mutation_guard.py" in pat and cnt == 2 for pat, cnt in carbon["cli_errors"].items())
+
+
+def test_oversized_skill_reference_file_exceeding_read_file_ceiling_flagged(tmp_path):
+    cfg = tmp_path / "config"
+    skill_dir = cfg / "skills" / "alpha-tool"
+    refs = skill_dir / "references"
+    refs.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text(
+        "---\nname: alpha-tool\ndescription: Alpha.\n---\nSee [huge](references/huge.md).\n",
+        encoding="utf-8",
+    )
+    (refs / "huge.md").write_text("h" * 47000, encoding="utf-8")
+
+    errs = _check_skill_links(skill_md, cfg)
+    assert any("huge.md" in e and "46080" in e for e in errs)
+
+    warnings: list[str] = []
+    errs_warn = _check_skill_links(skill_md, cfg, warnings_out=warnings)
+    assert errs_warn == []
+    assert any("huge.md" in w and "46080" in w for w in warnings)

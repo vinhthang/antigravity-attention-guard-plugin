@@ -29,6 +29,8 @@ from surface_validator import (
 )
 
 SKILL_BODY_MAX_BYTES = 24000
+READ_FILE_MAX_BYTES = 46080
+READ_FILE_MAX_LINES = 800
 DEFAULT_ALWAYS_ON_BUDGET = 16000
 
 _FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
@@ -172,6 +174,22 @@ def _check_skill_links(skill_file: Path, config_root: Path, *, warnings_out=None
         cand = (skills_root / cleaned).resolve()
         if not cand.exists():
             errs.append(f"Skill {skill_file}: missing skill reference path '~/.gemini/config/skills/{cleaned}'")
+
+    refs_dir = skill_dir / "references"
+    if refs_dir.is_dir():
+        ref_msgs = warnings_out if warnings_out is not None else errs
+        for ref_file in sorted(refs_dir.rglob("*.md")):
+            try:
+                raw_bytes = ref_file.read_bytes()
+            except OSError:
+                continue
+            byte_len = len(raw_bytes)
+            line_cnt = len(raw_bytes.decode("utf-8", errors="replace").splitlines())
+            if byte_len > READ_FILE_MAX_BYTES or line_cnt > READ_FILE_MAX_LINES:
+                ref_msgs.append(
+                    f"Skill {skill_file}: reference '{ref_file.name}' exceeds read_file single-call limit "
+                    f"({byte_len} B, {line_cnt} lines > {READ_FILE_MAX_BYTES} B / {READ_FILE_MAX_LINES} lines)"
+                )
     return errs
 
 
@@ -230,8 +248,14 @@ def _audit_skills_and_plugins(
                     errors.extend(f"Plugin {pdir.name}: {e}" for e in p_errs)
 
     for root in extra_skills_dirs or []:
+        resolved_root = root.expanduser().resolve()
+        home_agents = (Path.home() / ".agents" / "skills").resolve()
+        is_workspace_override = resolved_root != home_agents and "/.agents/skills" in resolved_root.as_posix()
         for sf in sorted(root.expanduser().glob("*/SKILL.md")):
-            if sf.parent.name not in known_skills:
+            if is_workspace_override:
+                known_skills[sf.parent.name] = sf
+                errors.extend(_check_skill_links(sf, config_root))
+            elif sf.parent.name not in known_skills:
                 known_skills[sf.parent.name] = sf
                 errors.extend(_check_skill_links(sf, config_root, warnings_out=warnings))
 
@@ -327,15 +351,28 @@ def _scan_transcripts(
     days: int,
     min_repeat: int,
     script_backed_skills: dict[str, list[str]],
-) -> tuple[dict[str, int], list[dict[str, Any]], int, dict[str, int]]:
+) -> tuple[dict[str, int], list[dict[str, Any]], int, dict[str, int], dict[str, dict[str, Any]]]:
     usage: Counter[str] = Counter()
     script_execs: Counter[str] = Counter()
     cli_errors: Counter[str] = Counter()
+    by_model_raw: dict[str, dict[str, Any]] = {}
     cutoff = time.time() - days * 86400
     scanned_files = 0
 
     if not brain_root.is_dir():
-        return {}, [], 0, {}
+        return {}, [], 0, {}, {}
+
+    def _model_bucket(model_name: str) -> dict[str, Any]:
+        bucket = by_model_raw.get(model_name)
+        if bucket is None:
+            bucket = {
+                "steps": 0,
+                "skill_usage": Counter(),
+                "script_skill_executions": Counter(),
+                "cli_errors": Counter(),
+            }
+            by_model_raw[model_name] = bucket
+        return bucket
 
     skill_names = sorted(known_skills.keys())
     script_refs = {
@@ -426,6 +463,91 @@ def _scan_transcripts(
                     if norm and norm not in seen_in_entry:
                         seen_in_entry.add(norm)
                         cli_errors[norm] += 1
+
+            # Per-model deduplicated step attribution (prefer transcript_full.jsonl when present)
+            tfull = tpath.with_name("transcript_full.jsonl")
+            model_source = tfull if tfull.is_file() else tpath
+            try:
+                model_text = model_source.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                model_text = ""
+            if model_text:
+                is_audit_m = (
+                    "weekly_skill_rule_audit.py" in model_text
+                    and "Weekly Skills & Rules Health Audit" in model_text
+                )
+                raw_records: list[dict[str, Any]] = []
+                latest_planner_idx: dict[int, int] = {}
+                for raw_m in model_text.splitlines():
+                    try:
+                        ent = json.loads(raw_m)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(ent, dict):
+                        continue
+                    if ent.get("created_at"):
+                        try:
+                            ts_m = datetime.fromisoformat(str(ent["created_at"])).timestamp()
+                        except ValueError:
+                            ts_m = cutoff
+                        if ts_m < cutoff:
+                            continue
+                    idx_pos = len(raw_records)
+                    raw_records.append(ent)
+                    if ent.get("type") == "PLANNER_RESPONSE" and isinstance(ent.get("step_index"), int):
+                        latest_planner_idx[ent["step_index"]] = idx_pos
+
+                current_model = "unknown"
+                skip_m_outputs = False
+                for pos, ent in enumerate(raw_records):
+                    etype_m = ent.get("type")
+                    if etype_m == "USER_INPUT":
+                        current_model = "unknown"
+                        skip_m_outputs = False
+                        continue
+                    if etype_m == "PLANNER_RESPONSE":
+                        s_idx = ent.get("step_index")
+                        if isinstance(s_idx, int) and latest_planner_idx.get(s_idx) != pos:
+                            continue
+                        current_model = str(ent.get("model") or "unknown")
+                        bucket = _model_bucket(current_model)
+                        bucket["steps"] += 1
+                        skip_m_outputs = _is_self_inspection_turn(ent)
+                        for tc in ent.get("tool_calls") or []:
+                            if not isinstance(tc, dict):
+                                continue
+                            args = tc.get("args")
+                            if isinstance(args, dict):
+                                pval = str(args.get("Path") or args.get("path") or args.get("file_path") or "")
+                                if "/SKILL.md" in pval:
+                                    for sname in skill_names:
+                                        if f"/{sname}/SKILL.md" in pval:
+                                            bucket["skill_usage"][sname] += 1
+                            if script_refs and not is_audit_m and not skip_m_outputs:
+                                for command in _tool_commands(tc):
+                                    segments = [
+                                        segment for segment in _split_shell_segments(command)
+                                        if not any(marker in segment for marker in _SELF_INSPECT_ARG_MARKERS)
+                                        and not _is_skill_test_command(segment)
+                                    ]
+                                    bucket["script_skill_executions"].update(
+                                        name for name, ref in script_refs.items()
+                                        if any(ref.search(segment) for segment in segments)
+                                    )
+                        continue
+                    if ent.get("status") == "RUNNING" or is_audit_m or skip_m_outputs:
+                        continue
+                    cstr = str(ent.get("content") or "") if "content" in ent else ""
+                    if cstr.startswith("Showing lines ") or "\nShowing lines " in cstr:
+                        continue
+                    if any(marker in cstr for marker in _AUDIT_NOISE_MARKERS):
+                        continue
+                    seen_m: set[str] = set()
+                    for err_m in _CLI_ERROR_RE.finditer(cstr):
+                        norm = " ".join(err_m.group(1).strip().split())
+                        if norm and norm not in seen_m:
+                            seen_m.add(norm)
+                            _model_bucket(current_model)["cli_errors"][norm] += 1
         except OSError:
             continue
 
@@ -434,7 +556,16 @@ def _scan_transcripts(
         for pat, cnt in sorted(cli_errors.items(), key=lambda kv: (-kv[1], kv[0]))
         if cnt >= min_repeat
     ]
-    return dict(usage), repeated, scanned_files, dict(script_execs)
+    by_model = {
+        m: {
+            "steps": data["steps"],
+            "skill_usage": dict(data["skill_usage"]),
+            "script_skill_executions": dict(data["script_skill_executions"]),
+            "cli_errors": dict(data["cli_errors"]),
+        }
+        for m, data in sorted(by_model_raw.items())
+    }
+    return dict(usage), repeated, scanned_files, dict(script_execs), by_model
 
 
 def _query_denials(db_path: Path, days: int) -> dict[str, Any]:
@@ -486,7 +617,7 @@ def run_weekly_audit(
         cfg, extra_skills_dirs, plugin_states=plugin_states
     )
     script_backed_skills = _script_backed_skills(known_skills)
-    usage, repeated_cli_errors, transcripts_scanned, script_execs = _scan_transcripts(
+    usage, repeated_cli_errors, transcripts_scanned, script_execs, by_model = _scan_transcripts(
         brain, known_skills, days, min_repeat, script_backed_skills,
     )
     unused_skills = sorted(name for name in known_skills if usage.get(name, 0) == 0)
@@ -508,6 +639,7 @@ def run_weekly_audit(
                 name for name in script_backed_skills if usage.get(name, 0) > 0 and script_execs.get(name, 0) == 0
             ),
         },
+        "by_model": by_model,
         "transcripts_scanned": transcripts_scanned,
         "repeated_cli_errors": repeated_cli_errors,
         "denials_7d": denials,
