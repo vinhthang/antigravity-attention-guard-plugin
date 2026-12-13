@@ -693,3 +693,22 @@ def test_oversized_skill_reference_file_exceeding_read_file_ceiling_flagged(tmp_
     errs_warn = _check_skill_links(skill_md, cfg, warnings_out=warnings)
     assert errs_warn == []
     assert any("huge.md" in w and "46080" in w for w in warnings)
+
+
+def test_rule_with_missing_global_or_pack_skill_path_flagged(tmp_path):
+    cfg, brain = tmp_path / "config", tmp_path / "brain"
+    _write_minimal_config(cfg)
+    brain.mkdir()
+
+    (cfg / "rules" / "bad-ref.md").write_text(
+        "---\ntrigger: model_decision\ndescription: Broken rule ref.\n---\n"
+        "Run `~/.gemini/config/skills/relocated-skill/scripts/tool.py` or "
+        "`~/.gemini/config/packs/skills/missing-pack/tool/scripts/run.py`.\n",
+        encoding="utf-8",
+    )
+
+    report = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert report["valid"] is False
+    joined = "\n".join(report["errors"])
+    assert "relocated-skill/scripts/tool.py" in joined
+    assert "missing-pack/tool/scripts/run.py" in joined

@@ -38,6 +38,7 @@ _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#?\s]+)\)")
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _GLOBAL_SKILL_REF_RE = re.compile(r"~/.gemini/config/skills/([A-Za-z0-9._/-]+)")
+_PACK_SKILL_REF_RE = re.compile(r"~/.gemini/config/packs/skills/([A-Za-z0-9._/-]+)")
 _CLI_ERROR_RE = re.compile(
     r"((?:unrecognized arguments|unknown flag|no such option|command not found|can't open file):?\s*[^\n\"\\`]+)",
     re.IGNORECASE,
@@ -122,6 +123,8 @@ def _audit_rules(
         else:
             other_lazy_count += 1
 
+        errors.extend(_check_config_skill_refs(text, f"Rule {rf}", config_root))
+
     if always_on_injected_chars > always_on_budget:
         errors.append(
             f"Always-on rule budget exceeded: {always_on_injected_chars} injected chars > {always_on_budget}"
@@ -138,6 +141,22 @@ def _audit_rules(
         },
         errors,
     )
+
+
+def _check_config_skill_refs(text: str, label: str, config_root: Path) -> list[str]:
+    errs: list[str] = []
+    for regex, root_dir, prefix in (
+        (_GLOBAL_SKILL_REF_RE, config_root / "skills", "~/.gemini/config/skills/"),
+        (_PACK_SKILL_REF_RE, config_root / "packs" / "skills", "~/.gemini/config/packs/skills/"),
+    ):
+        for rel in regex.findall(text):
+            cleaned = rel.rstrip(".,;:)`'\"")
+            if "<" in cleaned or ">" in cleaned:
+                continue
+            cand = (root_dir / cleaned).resolve()
+            if not cand.exists():
+                errs.append(f"{label}: missing skill reference path '{prefix}{cleaned}'")
+    return errs
 
 
 def _check_skill_links(skill_file: Path, config_root: Path, *, warnings_out=None) -> list[str]:
@@ -166,14 +185,7 @@ def _check_skill_links(skill_file: Path, config_root: Path, *, warnings_out=None
         if not cand.exists():
             errs.append(f"Skill {skill_file}: broken relative link '{link}'")
 
-    skills_root = config_root / "skills"
-    for rel in _GLOBAL_SKILL_REF_RE.findall(text):
-        cleaned = rel.rstrip(".,;:)`'\"")
-        if "<" in cleaned or ">" in cleaned:
-            continue
-        cand = (skills_root / cleaned).resolve()
-        if not cand.exists():
-            errs.append(f"Skill {skill_file}: missing skill reference path '~/.gemini/config/skills/{cleaned}'")
+    errs.extend(_check_config_skill_refs(text, f"Skill {skill_file}", config_root))
 
     refs_dir = skill_dir / "references"
     if refs_dir.is_dir():
