@@ -29,7 +29,7 @@ class PluginSurfaceSpec:
     )
 
 
-VALID_RULE_TRIGGERS: frozenset[str] = frozenset({"always_on", "model_decision", "glob", "manual"})
+VALID_RULE_TRIGGERS: frozenset[str] = frozenset({"always_on", "model_decision"})
 
 DEFAULT_SURFACE = PluginSurfaceSpec()
 
@@ -392,17 +392,19 @@ def validate_plugin_surface(
         fm = extract_frontmatter(content)
         trig = fm.get("trigger", "").strip()
         if trig not in VALID_RULE_TRIGGERS:
-            errs.append(
-                f"Invalid rule trigger '{trig}' in '{rel_path}' "
-                f"(expected one of {sorted(VALID_RULE_TRIGGERS)})"
-            )
+            if trig in {"glob", "manual"}:
+                errs.append(
+                    f"Invalid rule trigger '{trig}' in '{rel_path}': unsupported in Antigravity 2.43.1 "
+                    f"(expected one of {sorted(VALID_RULE_TRIGGERS)})"
+                )
+            else:
+                errs.append(
+                    f"Invalid rule trigger '{trig}' in '{rel_path}' "
+                    f"(expected one of {sorted(VALID_RULE_TRIGGERS)})"
+                )
         elif trig == "model_decision" and not fm.get("description", "").strip():
             errs.append(
                 f"Rule '{rel_path}' with trigger 'model_decision' missing non-empty 'description:' in frontmatter"
-            )
-        elif trig == "glob" and not (fm.get("globs", "").strip() or fm.get("glob", "").strip()):
-            errs.append(
-                f"Rule '{rel_path}' with trigger 'glob' missing non-empty 'globs:' in frontmatter"
             )
 
     aon = always_on_text(surface, tree)

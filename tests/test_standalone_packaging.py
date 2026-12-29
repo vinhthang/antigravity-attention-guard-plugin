@@ -48,7 +48,7 @@ def test_req_036_marketplace_manifest_and_assets():
 
     assert meta["name"] == "attention-guard"
     assert meta["displayName"] == "Attention Guard"
-    assert meta["version"] == "3.0.1"
+    assert meta["version"] == "3.0.2"
     assert "description" in meta and len(meta["description"]) > 20
     assert meta["logo"] == "assets/logo.svg"
     assert isinstance(meta.get("author"), dict) and meta["author"]["name"] == "Sam Hoang"

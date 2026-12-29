@@ -257,7 +257,11 @@ def _audit_skills_and_plugins(
                 plugin_count += 1
                 ok, p_errs, _ = validate_plugin_surface(pdir)
                 if not ok:
-                    errors.extend(f"Plugin {pdir.name}: {e}" for e in p_errs)
+                    for e in p_errs:
+                        if is_marketplace and e.endswith("is not triggered in any rules/*.md"):
+                            warnings.append(f"Plugin {pdir.name}: {e}")
+                        else:
+                            errors.append(f"Plugin {pdir.name}: {e}")
 
     for root in extra_skills_dirs or []:
         resolved_root = root.expanduser().resolve()
@@ -308,14 +312,17 @@ def _is_self_inspection_turn(entry: dict[str, Any]) -> bool:
 def _script_backed_skills(known_skills: dict[str, Path]) -> dict[str, list[str]]:
     result = {}
     for name, skill_file in known_skills.items():
-        scripts_dir = skill_file.parent / "scripts"
-        if scripts_dir.is_dir():
-            scripts = sorted(
-                path.name for path in scripts_dir.iterdir()
-                if path.is_file() and path.name not in {"__init__.py", "__pycache__"} and path.suffix != ".pyc"
-            )
-            if scripts:
-                result[name] = scripts
+        executables: list[str] = []
+        for subdir in ("scripts", "bin"):
+            sdir = skill_file.parent / subdir
+            if sdir.is_dir():
+                executables.extend(
+                    f"{subdir}/{path.name}"
+                    for path in sorted(sdir.iterdir())
+                    if path.is_file() and path.name not in {"__init__.py", "__pycache__"} and path.suffix != ".pyc"
+                )
+        if executables:
+            result[name] = executables
     return result
 
 
@@ -388,7 +395,7 @@ def _scan_transcripts(
 
     skill_names = sorted(known_skills.keys())
     script_refs = {
-        name: re.compile(r"(?<![\w.-])" + re.escape(name) + r"/scripts/")
+        name: re.compile(r"(?<![\w.-])" + re.escape(name) + r"/(?:scripts|bin)/")
         for name in script_backed_skills
     }
     for tpath in sorted(brain_root.glob("*/.system_generated/logs/transcript.jsonl")):

@@ -162,3 +162,49 @@ class TestAgyFastMcpGuards:
         assert run_hook({"toolCall": {"name": name, "args": {
             "ServerName": server, "ToolName": tool, "Arguments": arguments,
         }}})["decision"] == decision
+
+
+class TestQuoteHeredocAndSuppressionGuard:
+    @pytest.mark.parametrize("cmd", [
+        "python3 - <<'EOF'\nimport re\nDES = re.compile(r\"git reset --hard|git clean -f|rm -rf /\")\nEOF",
+        "python3 -c 's = \"git reset --hard; git checkout .\"'",
+        "rg 'git clean -f|git restore .' scripts/",
+    ])
+    def test_non_shell_heredoc_and_quoted_payloads_allowed(self, cmd):
+        res = run_hook({"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+        assert res["decision"] == "allow", res
+
+    @pytest.mark.parametrize("cmd", [
+        'bash -c "echo hi && git reset --hard"',
+        "sh <<'EOF'\ngit clean -fd\nEOF",
+        "ssh -o BatchMode=yes oracle10 'cd /app && git restore .'",
+    ])
+    def test_shell_wrappers_and_shell_heredocs_denied(self, cmd):
+        res = run_hook({"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+        assert res["decision"] == "deny", res
+
+    @pytest.mark.parametrize("cmd", [
+        "pytest tests/ || true",
+        "rtk go test ./... || true",
+        "go build ./... || true",
+        "golangci-lint run || true",
+        "cargo clippy || :",
+        "git merge --no-commit --no-ff origin/master || true",
+        'git commit -m "x" || true',
+    ])
+    def test_error_suppression_on_tests_builds_linters_mutations_denied(self, cmd):
+        res = run_hook({"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+        assert res["decision"] == "deny", res
+        assert "|| true" in res.get("reason", "")
+
+    @pytest.mark.parametrize("cmd", [
+        'rg "foo" src/ || true',
+        "grep -q bar file.txt || true",
+        "git diff --quiet || true",
+        "lsof -i :8080 || true",
+        "ssh -o BatchMode=yes oracle10 'docker ps || true'",
+    ])
+    def test_readonly_probes_with_or_true_allowed(self, cmd):
+        res = run_hook({"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+        assert res["decision"] == "allow", res
+

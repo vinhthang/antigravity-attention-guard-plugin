@@ -258,25 +258,262 @@ def check_test_tampering(target_file: str, args: dict) -> str | None:
     return None
 
 
-def check_destructive_command(cmd_str: str) -> str | None:
-    if not cmd_str or not isinstance(cmd_str, str):
-        return None
-    clean_cmd = re.sub(r"\\\r?\n", " ", cmd_str)
-    sub_cmds = re.split(r"[;&|]+", clean_cmd)
-    for sub in sub_cmds:
-        s = sub.strip()
-        if not s:
+_SHELL_INTERPRETERS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_SSH_VALUE_FLAGS = frozenset({
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J",
+    "-L", "-l", "-m", "-O", "-o", "-P", "-p", "-Q", "-R", "-S", "-W", "-w",
+})
+_WRAPPER_PREFIX_BINS = frozenset({"rtk", "sudo", "env", "command", "nohup"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC_OP_RE = re.compile(r"(?<!<)<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))")
+_GUARDED_SUPPRESSION_BINS = frozenset({
+    "golangci-lint", "ruff", "mypy", "pyright", "tsc", "eslint", "flake8", "black",
+    "mvn", "mvnw", "gradle", "gradlew", "make", "cmake", "helm", "rm", "mv", "cp",
+})
+_GIT_MUTATING_SUBCMDS = frozenset({
+    "commit", "push", "merge", "rebase", "cherry-pick", "am", "pull", "tag",
+    "reset", "clean", "checkout", "restore",
+})
+_KUBECTL_READONLY_VERBS = frozenset({
+    "get", "describe", "logs", "top", "cluster-info", "explain",
+    "api-resources", "api-versions", "version", "diff", "wait", "events",
+})
+
+
+def _unwrap_command_tokens(seg: str) -> list[str]:
+    try:
+        tokens = shlex.split(seg)
+    except Exception:
+        tokens = seg.split()
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if _ENV_ASSIGN_RE.match(tok):
+            i += 1
             continue
-        try:
-            tokens = shlex.split(s)
-        except Exception:
-            tokens = s.split()
-        while tokens and tokens[0] in ("rtk", "sudo"):
-            tokens.pop(0)
+        base = os.path.basename(tok)
+        if base == "env":
+            i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or _ENV_ASSIGN_RE.match(tokens[i])):
+                i += 1
+            continue
+        if base in _WRAPPER_PREFIX_BINS:
+            i += 1
+            continue
+        break
+    return tokens[i:]
+
+
+def _split_shell_ops(cmd_str: str) -> list[tuple[str, str]]:
+    """Split shell command into (segment, trailing_operator) pairs outside quotes."""
+    pairs: list[tuple[str, str]] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    last_redirect = -2
+    n = len(cmd_str)
+    i = 0
+    while i < n:
+        ch = cmd_str[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+            buf.append(ch)
+        elif ch in ("'", '"'):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            buf.append(ch)
+        elif quote is None and ch == "&" and (i == last_redirect + 1 or cmd_str[i + 1 : i + 2] == ">"):
+            buf.append(ch)
+        elif quote is None and ch in (";", "&", "|", "\n"):
+            op = ch
+            if ch in ("&", "|") and i + 1 < n and cmd_str[i + 1] == ch:
+                op = ch + ch
+                i += 1
+            seg = "".join(buf).strip()
+            if seg:
+                pairs.append((seg, op))
+            buf = []
+        else:
+            if quote is None and ch == ">":
+                last_redirect = i
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        pairs.append((tail, ""))
+    return pairs
+
+
+def _find_unquoted_heredocs(line: str) -> list[tuple[str, bool, str]]:
+    """Return [(delimiter, strip_tabs, prefix_before_op)] for unquoted <<DELIM ops."""
+    found: list[tuple[str, bool, str]] = []
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            i += 1
+            continue
+        if quote is None and line.startswith("<<", i) and not line.startswith("<<<", i):
+            m = _HEREDOC_OP_RE.match(line, i)
+            if m:
+                delim = m.group(2) or m.group(3) or m.group(4) or ""
+                found.append((delim, m.group(1) == "-", line[:i]))
+                i = m.end()
+                continue
+        i += 1
+    return found
+
+
+def _extract_heredocs(cmd_str: str) -> tuple[str, list[str]]:
+    """Strip heredoc bodies from cmd_str; return shell-fed bodies separately for inspection."""
+    lines = cmd_str.splitlines()
+    kept_lines: list[str] = []
+    shell_bodies: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []
+    current_body: list[str] = []
+
+    for line in lines:
+        if pending:
+            delim, strip_tabs, is_shell = pending[0]
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delim:
+                if is_shell and current_body:
+                    shell_bodies.append("\n".join(current_body))
+                current_body = []
+                pending.pop(0)
+            else:
+                current_body.append(line)
+            continue
+
+        kept_lines.append(line)
+        for delim, strip_tabs, prefix in _find_unquoted_heredocs(line):
+            pre_segs = _split_shell_ops(prefix)
+            last_seg = pre_segs[-1][0] if pre_segs else prefix
+            toks = _unwrap_command_tokens(last_seg)
+            bin_name = os.path.basename(toks[0]) if toks else ""
+            is_shell = bin_name in _SHELL_INTERPRETERS or bin_name == "ssh"
+            pending.append((delim, strip_tabs, is_shell))
+
+    if pending and current_body and pending[0][2]:
+        shell_bodies.append("\n".join(current_body))
+
+    return "\n".join(kept_lines), shell_bodies
+
+
+def _extract_ssh_remote_command(tokens: list[str]) -> str:
+    """Extract remote command string after ssh options and host."""
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in _SSH_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        # First positional is host; everything after it is the remote command
+        i += 1
+        break
+    if i < len(tokens):
+        return " ".join(tokens[i:]).strip()
+    return ""
+
+
+def _is_true_noop(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    base = os.path.basename(tokens[0])
+    return base in {"true", ":"}
+
+
+def _is_guarded_suppression_lhs(seg: str, tokens: list[str]) -> bool:
+    if is_test_command(seg):
+        return True
+    if not tokens:
+        return False
+    bin_name = os.path.basename(tokens[0]).lower()
+    if bin_name in _GUARDED_SUPPRESSION_BINS:
+        return True
+    rest = [t for t in tokens[1:] if not t.startswith("-")]
+    sub = rest[0].lower() if rest else ""
+    if bin_name == "cargo":
+        return sub in {"build", "check", "clippy", "test", "bench", "install"}
+    if bin_name == "go":
+        return sub in {"build", "vet", "test", "install", "generate"}
+    if bin_name in {"npm", "pnpm", "yarn", "bun"}:
+        if sub in {"test", "build", "lint", "check", "typecheck"}:
+            return True
+        if sub == "run" and len(rest) > 1 and rest[1].lower() in {"test", "build", "lint", "check", "typecheck"}:
+            return True
+    if bin_name == "git":
+        return sub in _GIT_MUTATING_SUBCMDS
+    if bin_name == "kubectl":
+        return bool(sub) and sub not in _KUBECTL_READONLY_VERBS
+    return False
+
+
+def check_destructive_command(cmd_str: str, _depth: int = 0) -> str | None:
+    if not cmd_str or not isinstance(cmd_str, str) or _depth > 4:
+        return None
+    stripped_cmd, shell_bodies = _extract_heredocs(cmd_str)
+    for body in shell_bodies:
+        if err := check_destructive_command(body, _depth=_depth + 1):
+            return err
+
+    clean_cmd = re.sub(r"\\\r?\n", " ", stripped_cmd)
+    seg_ops = _split_shell_ops(clean_cmd)
+    for idx, (s, op) in enumerate(seg_ops):
+        tokens = _unwrap_command_tokens(s)
         if not tokens:
             continue
 
-        bin_name = tokens[0]
+        if op == "||" and idx + 1 < len(seg_ops):
+            rhs_tokens = _unwrap_command_tokens(seg_ops[idx + 1][0])
+            if _is_true_noop(rhs_tokens) and _is_guarded_suppression_lhs(s, tokens):
+                return (
+                    f"Attention Guard: Error suppression ('|| true') on test, build, lint, or mutating command "
+                    f"'{s}' is forbidden."
+                )
+
+        bin_name = os.path.basename(tokens[0])
+        if bin_name in _SHELL_INTERPRETERS:
+            for ti, tok in enumerate(tokens[1:], start=1):
+                if tok == "--":
+                    break
+                if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                    if ti + 1 < len(tokens):
+                        if err := check_destructive_command(tokens[ti + 1], _depth=_depth + 1):
+                            return err
+                    break
+        elif bin_name == "ssh":
+            remote_cmd = _extract_ssh_remote_command(tokens)
+            if remote_cmd:
+                if err := check_destructive_command(remote_cmd, _depth=_depth + 1):
+                    return err
+
         if bin_name == "git" and len(tokens) > 1:
             subcmd = tokens[1]
             if subcmd == "reset" and any(t == "--hard" or t.startswith("--hard=") for t in tokens[2:]):
@@ -320,10 +557,10 @@ def check_destructive_command(cmd_str: str) -> str | None:
                     if norm == "":
                         if tgt == "" and any(q in s for q in ('""', "''")):
                             return f"Attention Guard: Sweeping destructive command '{cmd_str}' is forbidden (catastrophic rm targeting '{tgt}')."
-    if "kubectl" in cmd_str:
+    if "kubectl" in stripped_cmd:
         from kubectl_guard import check_kubectl_mutation
 
-        return check_kubectl_mutation(cmd_str)
+        return check_kubectl_mutation(stripped_cmd)
     return None
 
 

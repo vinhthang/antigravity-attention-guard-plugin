@@ -415,20 +415,23 @@ def test_model_decision_rule_missing_description_fails(tmp_path):
     assert any("description" in e for e in errs)
 
 
-def test_glob_rule_validation_and_zero_always_on(tmp_path):
+def test_unsupported_glob_and_manual_triggers_rejected_in_agy_2_43(tmp_path):
+    from surface_validator import is_always_on_rule
+
     rules_dir = tmp_path / "rules"
     rules_dir.mkdir()
     rule_file = rules_dir / "py.md"
-    rule_file.write_text("---\ntrigger: glob\n---\n# Rule\n", encoding="utf-8")
 
-    ok_missing, errs_missing, _ = validate_plugin_surface(tmp_path)
-    assert ok_missing is False
-    assert any("globs" in e for e in errs_missing)
-
-    rule_file.write_text("---\ntrigger: glob\nglobs: \"*.py\"\n---\n# Rule\n", encoding="utf-8")
-    ok_valid, errs_valid, census = validate_plugin_surface(tmp_path)
-    assert ok_valid is True, f"Expected valid, got: {errs_valid}"
-    assert census["always_on_chars"] == 0
+    for trig_block, bad_trig in (
+        ('---\ntrigger: glob\nglobs: "*.py"\n---\n# Rule\n', "glob"),
+        ("---\ntrigger: manual\ndescription: Manual rule.\n---\n# Rule\n", "manual"),
+    ):
+        rule_file.write_text(trig_block, encoding="utf-8")
+        ok, errs, census = validate_plugin_surface(tmp_path)
+        assert ok is False, f"Expected {bad_trig!r} to be rejected in Antigravity 2.43.1"
+        assert any("Invalid rule trigger" in e and bad_trig in e for e in errs), errs
+        assert census["always_on_chars"] == 0
+        assert is_always_on_rule("rules/py.md", trig_block) is False
 
 
 def test_invalid_rule_trigger_value_fails(tmp_path):

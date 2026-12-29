@@ -712,3 +712,110 @@ def test_rule_with_missing_global_or_pack_skill_path_flagged(tmp_path):
     joined = "\n".join(report["errors"])
     assert "relocated-skill/scripts/tool.py" in joined
     assert "missing-pack/tool/scripts/run.py" in joined
+
+
+def test_bin_backed_skill_execution_counted_like_archify(tmp_path):
+    cfg, brain = tmp_path / "config", tmp_path / "brain"
+    _write_minimal_config(cfg)
+
+    archify_skill = _write_skill(cfg / "skills", "archify-like", "Run bin/archify.mjs.")
+    (archify_skill.parent / "scripts").mkdir()
+    (archify_skill.parent / "scripts" / "helper.py").write_text("# helper\n", encoding="utf-8")
+    (archify_skill.parent / "bin").mkdir()
+    (archify_skill.parent / "bin" / "archify.mjs").write_text("// cli\n", encoding="utf-8")
+
+    pure_bin_skill = _write_skill(cfg / "skills", "pure-bin", "Run bin/cli.mjs.")
+    (pure_bin_skill.parent / "bin").mkdir()
+    (pure_bin_skill.parent / "bin" / "cli.mjs").write_text("// cli\n", encoding="utf-8")
+
+    t_dir = brain / "conv-bin" / ".system_generated" / "logs"
+    t_dir.mkdir(parents=True)
+    steps = [
+        {"type": "USER_INPUT", "content": "Draw diagram"},
+        {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "model": "gemini-4-carbon-high",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": str(archify_skill)}},
+                {"name": "read_file", "args": {"Path": str(pure_bin_skill)}},
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "node ~/.gemini/config/skills/archify-like/bin/archify.mjs finalize architecture candidate.json out.html --json"
+                    },
+                },
+            ],
+        },
+    ]
+    payload_text = "".join(json.dumps(s) + "\n" for s in steps)
+    (t_dir / "transcript.jsonl").write_text(payload_text, encoding="utf-8")
+    (t_dir / "transcript_full.jsonl").write_text(payload_text, encoding="utf-8")
+
+    report = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert "archify-like" in report["skills"]["script_backed_skills"]
+    assert "pure-bin" in report["skills"]["script_backed_skills"]
+    assert report["skills"]["script_skill_executions"] == {"archify-like": 1}
+    assert report["skills"]["read_without_execution_skills"] == ["pure-bin"]
+    assert report["by_model"]["gemini-4-carbon-high"]["script_skill_executions"] == {"archify-like": 1}
+
+
+def test_marketplace_plugin_untriggered_skills_warn_while_local_and_structural_errors_fail(tmp_path):
+    cfg, brain = tmp_path / "config", tmp_path / "brain"
+    _write_minimal_config(cfg)
+    brain.mkdir()
+
+    # Marketplace plugin with a rule that only references one of its two skills
+    market = cfg / "plugins" / "market-cf"
+    (market / "rules").mkdir(parents=True)
+    (market / "rules" / "workers.md").write_text(
+        "---\ntrigger: model_decision\ndescription: Workers guidance.\n---\nUse `triggered-skill`.\n",
+        encoding="utf-8",
+    )
+    _write_skill(market / "skills", "triggered-skill", "Triggered body.")
+    _write_skill(market / "skills", "untriggered-skill", "Untriggered body.")
+    (market / "plugin.json").write_text(json.dumps({"name": "market-cf", "description": "Partner plugin"}), encoding="utf-8")
+
+    (cfg / "config.json").write_text(
+        json.dumps(
+            {
+                "plugins": {
+                    "market-cf": {
+                        "installedFrom": {
+                            "id": "antigravity-plugins-partners/plugin/market-cf",
+                            "marketplace": "antigravity-plugins-partners",
+                            "version": "1.0.0",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert report["valid"] is True
+    assert report["errors"] == []
+    assert any("Plugin market-cf: Skill 'untriggered-skill' is not triggered in any rules/*.md" == w for w in report["warnings"])
+
+    # Genuine structural breakage inside a marketplace plugin must still fail as a hard error
+    (market / "scripts").mkdir(parents=True)
+    broken_py = market / "scripts" / "broken.py"
+    broken_py.write_text("def broken(:\n", encoding="utf-8")
+    report_broken = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert report_broken["valid"] is False
+    assert any("Python syntax error" in err for err in report_broken["errors"])
+    broken_py.unlink()
+
+    # Local (non-marketplace) plugin with an untriggered skill must still fail as a hard error
+    local = cfg / "plugins" / "local-own"
+    (local / "rules").mkdir(parents=True)
+    (local / "rules" / "local.md").write_text(
+        "---\ntrigger: model_decision\ndescription: Local rule.\n---\nNo skills named here.\n",
+        encoding="utf-8",
+    )
+    _write_skill(local / "skills", "local-untriggered", "Body.")
+    (local / "plugin.json").write_text(json.dumps({"name": "local-own", "description": "Local plugin"}), encoding="utf-8")
+    report_local = run_weekly_audit(config_root=cfg, brain_root=brain, db_path=tmp_path / "missing.db")
+    assert report_local["valid"] is False
+    assert any("Plugin local-own: Skill 'local-untriggered' is not triggered in any rules/*.md" == err for err in report_local["errors"])
